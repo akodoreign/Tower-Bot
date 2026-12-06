@@ -1,4 +1,4 @@
-﻿"""
+"""
 recovery_pipeline.py - standalone Recovery mission modules.
 
 Recovery is not Rescue. The target is a thing, record, relic, memory,
@@ -17,6 +17,7 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import asyncio
 import json
@@ -230,7 +231,14 @@ def _specificity_score(plan: Dict[str, Any], context: Dict[str, Any]) -> int:
 def _is_generic_plan(plan: Dict[str, Any], context: Dict[str, Any]) -> bool:
     blob = json.dumps(plan, ensure_ascii=False).lower()
     has_context = bool(context.get("canon_terms") or context.get("objects") or context.get("stakes"))
-    return (has_context and _specificity_score(plan, context) < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
+    score = _specificity_score(plan, context)
+    if has_context and score >= 3:
+        # Anchored in mission canon -- markers alone cannot reject it. The
+        # fallback fields merged into partial LLM plans contain some of our own
+        # markers, so a marker hit on an anchored plan is self-poisoning, not
+        # a signal the plan is generic.
+        return False
+    return (has_context and score < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
 
 
 def _party_strength() -> Dict[str, Any]:
@@ -352,6 +360,129 @@ def _faction_style(faction: str) -> str:
     return "straight contract, practical concerns, payment on return"
 
 
+def _npc_seeds(mission: dict, context: Dict[str, Any], rival_party: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Pull real NPC voice data from DB for the key roles in this recovery.
+    Returns a dict keyed by role label; each entry has name, quote, motivation, rank, faction.
+    Used to ground LLM dialogue and personalize the fallback bank.
+    """
+    seeds: Dict[str, Any] = {}
+    district = context.get("district", "")
+
+    # Sponsor contact — try mission.contact, then faction-affiliated NPC
+    contact_name = mission.get("contact") or mission.get("npc_giver") or ""
+    if contact_name:
+        rows = _db_rows(
+            "SELECT name, `rank`, motivation, quote, oracle_notes, faction, role FROM npcs "
+            "WHERE LOWER(name) = LOWER(%s) LIMIT 1",
+            (contact_name,),
+        )
+        if rows:
+            r = rows[0]
+            seeds["sponsor"] = {
+                "name": r["name"],
+                "rank": r.get("rank") or "",
+                "motivation": (r.get("motivation") or "")[:180],
+                "quote": r.get("quote") or "",
+                "faction": r.get("faction") or mission.get("faction", ""),
+            }
+    if "sponsor" not in seeds:
+        # Fall back to any NPC affiliated with the hiring faction
+        faction = mission.get("faction", "")
+        if faction:
+            rows = _db_rows(
+                "SELECT name, `rank`, motivation, quote, faction, role FROM npcs "
+                "WHERE faction LIKE %s AND status NOT IN ('dead','retired') ORDER BY RAND() LIMIT 1",
+                (f"%{faction}%",),
+            )
+            if rows:
+                r = rows[0]
+                seeds["sponsor"] = {
+                    "name": r["name"],
+                    "rank": r.get("rank") or "",
+                    "motivation": (r.get("motivation") or "")[:180],
+                    "quote": r.get("quote") or "",
+                    "faction": r.get("faction") or faction,
+                }
+
+    # Holder — NPC near the context district who might hold the target
+    holder_rows = _db_rows(
+        "SELECT name, `rank`, motivation, quote, faction, role FROM npcs "
+        "WHERE location LIKE %s AND status NOT IN ('dead','retired') ORDER BY RAND() LIMIT 1",
+        (f"%{district}%",),
+    )
+    if not holder_rows:
+        holder_rows = _db_rows(
+            "SELECT name, `rank`, motivation, quote, faction, role FROM npcs "
+            "WHERE status NOT IN ('dead','retired') ORDER BY RAND() LIMIT 1"
+        )
+    if holder_rows:
+        r = holder_rows[0]
+        seeds["holder"] = {
+            "name": r["name"],
+            "rank": r.get("rank") or r.get("role") or "local",
+            "motivation": (r.get("motivation") or "")[:180],
+            "quote": r.get("quote") or "",
+            "faction": r.get("faction") or "",
+        }
+
+    # Rival party lead — from rival_party members or a random NPC from an opposing party
+    rival_name = ""
+    rival_members = rival_party.get("members") or []
+    if isinstance(rival_members, list) and rival_members:
+        rival_name = str(rival_members[0]) if isinstance(rival_members[0], str) else (rival_members[0].get("name") or "")
+    if rival_name:
+        rows = _db_rows(
+            "SELECT name, `rank`, motivation, quote, faction FROM npcs "
+            "WHERE LOWER(name) = LOWER(%s) LIMIT 1",
+            (rival_name,),
+        )
+        if rows:
+            r = rows[0]
+            seeds["rival"] = {
+                "name": r["name"],
+                "rank": r.get("rank") or "adventurer",
+                "motivation": (r.get("motivation") or "")[:180],
+                "quote": r.get("quote") or "",
+                "faction": r.get("faction") or rival_party.get("name", ""),
+            }
+    if "rival" not in seeds:
+        seeds["rival"] = {
+            "name": rival_party.get("name") or "rival crew",
+            "rank": "rival party lead",
+            "motivation": f"Get to the target first and claim the contract pay.",
+            "quote": "",
+            "faction": "",
+        }
+
+    # 2-3 local NPCs near the district for witness/local lines
+    local_rows = _db_rows(
+        "SELECT name, `rank`, motivation, quote, role FROM npcs "
+        "WHERE location LIKE %s AND status NOT IN ('dead','retired') ORDER BY RAND() LIMIT 3",
+        (f"%{district}%",),
+    )
+    if not local_rows:
+        local_rows = _db_rows(
+            "SELECT name, `rank`, motivation, quote, role FROM npcs "
+            "WHERE status NOT IN ('dead','retired') ORDER BY RAND() LIMIT 3"
+        )
+    seeds["locals"] = [
+        {
+            "name": r["name"],
+            "rank": r.get("rank") or r.get("role") or "local",
+            "motivation": (r.get("motivation") or "")[:120],
+            "quote": r.get("quote") or "",
+        }
+        for r in local_rows
+    ]
+
+    # Current weather for local colour
+    weather_rows = _db_rows("SELECT current_weather FROM weather_state LIMIT 1")
+    seeds["weather"] = (weather_rows[0].get("current_weather") or "") if weather_rows else ""
+
+    return seeds
+
+
 def _reward_profile(target_type: str, mission: dict) -> Dict[str, Any]:
     if target_type == "missing_pet":
         return {"ec": 60, "kharma": 25, "note": "Low pay, some Kharma. This matters because someone loves the animal."}
@@ -371,7 +502,20 @@ def _reward_profile(target_type: str, mission: dict) -> Dict[str, Any]:
     return {"ec": int(base * mult), "kharma": kharma, "note": TARGET_TYPES[target_type]["pay"]}
 
 
-async def _ollama(prompt: str, tokens: int = 2400) -> str:
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
+async def _ollama(prompt: str, tokens: int = 3500) -> str:
     try:
         from src.resource_cop import wait_for_ollama_turn
 
@@ -381,17 +525,19 @@ async def _ollama(prompt: str, tokens: int = 2400) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=240.0) as c:
-            r = await c.post(
+            r = await text_post(c,
                 OLLAMA_URL,
                 json={
                     "model": OLLAMA_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.82, "num_predict": tokens},
+                    "options": {"temperature": 0.82, "num_predict": tokens, "think": True, "num_ctx": _fit_ctx(prompt, tokens)},
                 },
             )
             r.raise_for_status()
-            return r.json()["message"]["content"].strip()
+            text = r.json()["message"]["content"].strip()
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+            return text
     except Exception as e:
         logger.warning(f"[RECOVERY] Ollama unavailable: {e}")
         return ""
@@ -415,11 +561,45 @@ async def _generate_plan(
     strength: Dict[str, Any],
     rival_party: Dict[str, Any],
     reward: Dict[str, Any],
+    npc_seeds: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     spec = TARGET_TYPES[target_type]
     faction = mission.get("faction", "Adventurers Guild")
     examples = ", ".join(spec["examples"])
     mission_context = _mission_context(mission)
+
+    # Build NPC voice block for the prompt
+    _voice_lines: List[str] = []
+    if npc_seeds:
+        sp = npc_seeds.get("sponsor")
+        if sp:
+            _voice_lines.append(
+                f"Sponsor NPC: {sp['name']} ({sp['rank'] or sp['faction']}) — "
+                f"motivation: {sp['motivation'] or 'contract completion'} — "
+                f"voice sample: {sp['quote'] or 'terse and transactional'}"
+            )
+        hl = npc_seeds.get("holder")
+        if hl:
+            _voice_lines.append(
+                f"Holder NPC: {hl['name']} ({hl['rank']}) — "
+                f"motivation: {hl['motivation'] or 'self-interest'} — "
+                f"voice sample: {hl['quote'] or 'defensive and cagey'}"
+            )
+        rv = npc_seeds.get("rival")
+        if rv:
+            _voice_lines.append(
+                f"Rival: {rv['name']} — motivation: {rv['motivation']} — "
+                f"voice sample: {rv['quote'] or 'competitive and direct'}"
+            )
+        for loc in (npc_seeds.get("locals") or [])[:2]:
+            _voice_lines.append(
+                f"Local NPC: {loc['name']} ({loc['rank']}) — "
+                f"voice sample: {loc['quote'] or 'wary and brief'}"
+            )
+        if npc_seeds.get("weather"):
+            _voice_lines.append(f"City weather today: {npc_seeds['weather']} — locals reference it.")
+    _voice_block = "\n".join(_voice_lines) if _voice_lines else "No live NPC data — invent plausible voices."
+
     prompt = f"""Create a D&D Recovery mission module plan as JSON only.
 
 Recovery is not Rescue. Do not make a living person the main target.
@@ -437,6 +617,8 @@ Recent news: {_recent_news()}
 Party: {_party_note(strength)}
 DCs: {dcs}
 Reward profile: {reward}
+Live NPC voices (use these names and voice patterns in dialogue_bank):
+{_voice_block}
 
 User rules:
 - Recovery types include evidence, relic/artifact, lost expedition gear, memory/identity, data/record, misplaced cargo, and missing pets.
@@ -460,13 +642,127 @@ Return JSON object only with:
 - rival_pressure: how rival faction/party may interfere without stealing the whole mission
 - moral_note: only if target type deserves one; otherwise say "none"
 - map_plan: none/one_map/two_maps plus why
-- dialogue_bank: at least 16 lines from sponsor, witness, holder, rival, clerk, local, or pet owner
+- dialogue_bank: at least 16 lines using the REAL NPC names from "Live NPC voices" above. Write each line as "Name (role): [their exact words]". Make each line sound like the character's voice sample. Include 2-3 lines for sponsor, 2-3 for holder, 2 for rival, 2-3 for witnesses/locals, and 1-2 for clerk or bystanders. Reference the weather or city context where it fits.
 - outcome_table: intact, usable, truth_only, wrong_holder, lost_destroyed outcomes with pay and consequence
 - debrief: strict sponsor response for each outcome
 - news_seed
 - follow_up_hooks: 5 hooks"""
-    data = _parse_json(await _ollama(prompt))
-    return _normalize_plan(data, mission, target_type, context, dcs, rival_party)
+    data = None
+    for attempt in range(3):
+        data = _parse_json(await _ollama(prompt))
+        if data:
+            break
+        logger.warning(f"[RECOVERY] LLM returned no usable plan (attempt {attempt + 1}/3) for '{mission.get('title', 'Recovery')}'")
+        await asyncio.sleep(2)
+    if not data:
+        logger.warning("[RECOVERY] LLM unavailable after retries; using mission-faithful fallback")
+    return _normalize_plan(data, mission, target_type, context, dcs, rival_party, npc_seeds=npc_seeds)
+
+
+def _pick_holder_npc(context: Dict[str, Any]) -> str:
+    """Return a named NPC from DB near the context district, or a descriptive fallback."""
+    district = context.get("district", "")
+    try:
+        rows = _db_rows(
+            "SELECT name, role, faction FROM npcs WHERE status NOT IN ('dead','retired') "
+            "AND location LIKE %s ORDER BY RAND() LIMIT 1",
+            (f"%{district}%",),
+        )
+        if rows:
+            r = rows[0]
+            return f"{r['name']} ({r.get('role','') or r.get('faction','unknown')})"
+        # Fallback: any living NPC
+        rows2 = _db_rows("SELECT name, role FROM npcs WHERE status NOT IN ('dead','retired') ORDER BY RAND() LIMIT 1")
+        if rows2:
+            return f"{rows2[0]['name']} ({rows2[0].get('role','independent')})"
+    except Exception:
+        pass
+    return "an unnamed holder who can be negotiated with, bypassed, or exposed"
+
+
+def _build_fallback_dialogue(
+    target_type: str,
+    context: Dict[str, Any],
+    rival_party: Dict[str, Any],
+    npc_seeds: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Build a DB-seeded fallback dialogue bank using real NPC names and voice samples."""
+    seeds = npc_seeds or {}
+    sp   = seeds.get("sponsor") or {}
+    hl   = seeds.get("holder") or {}
+    rv   = seeds.get("rival") or {}
+    locs = seeds.get("locals") or []
+    weather = seeds.get("weather") or ""
+
+    sp_name  = sp.get("name") or "Sponsor"
+    sp_quote = sp.get("quote") or ""
+    sp_rank  = sp.get("rank") or sp.get("faction") or "contact"
+
+    hl_name  = hl.get("name") or "the holder"
+    hl_quote = hl.get("quote") or ""
+    hl_rank  = hl.get("rank") or "local"
+
+    rv_name  = rv.get("name") or rival_party.get("name") or "rival crew"
+
+    loc1 = locs[0] if locs else {}
+    loc2 = locs[1] if len(locs) > 1 else {}
+    loc3 = locs[2] if len(locs) > 2 else {}
+
+    district = context.get("district") or context.get("name") or "the district"
+    place    = context.get("name") or "the location"
+
+    weather_ref = f" {weather}." if weather else ""
+
+    # Sponsor lines — terse, contract-focused, in their voice
+    sp_lines = [
+        f"{sp_name} ({sp_rank}): " + (sp_quote if sp_quote else f"Payment is on return. Philosophy is unpaid."),
+        f"{sp_name}: Damaged is not intact. Do not make me define the difference.",
+        f"{sp_name}: I am not paying for the story of how it got away.",
+    ]
+
+    # Holder lines — defensive, self-interested
+    hl_lines = [
+        f"{hl_name} ({hl_rank}): " + (hl_quote if hl_quote else f"I did not take it. I found it. That is a different category."),
+        f"{hl_name}: Possession is not theft if nobody came looking before you.",
+        f"{hl_name}: Name your price. I have better things to protect than sentiment.",
+    ]
+
+    # Rival lines
+    rv_lines = [
+        f"{rv_name}: We can both walk away paid if you stop being heroic about it.",
+        f"{rv_name}: Your sponsor posted first. Mine posted higher. Jurisdiction is unclear.",
+    ]
+
+    # Local lines — grounded, city-flavoured
+    loc_lines: List[str] = []
+    if loc1:
+        l1q = loc1.get("quote") or f"Things go missing in {district} and then they stop being missing for the wrong person."
+        loc_lines.append(f"{loc1.get('name', 'Local')} ({loc1.get('rank','local')}): {l1q}")
+    else:
+        loc_lines.append(f"Local ({district}): Things go missing here and then they stop being missing for the wrong person.")
+    if loc2:
+        l2q = loc2.get("quote") or f"I saw the mark.{weather_ref} I did not say I saw who carried it."
+        loc_lines.append(f"{loc2.get('name', 'Witness')} ({loc2.get('rank','witness')}): {l2q}")
+    else:
+        loc_lines.append(f"Witness ({district}): I saw the mark. I did not say I saw who carried it.")
+    if loc3:
+        l3q = loc3.get("quote") or f"That thing made {place} feel colder when you named it out loud."
+        loc_lines.append(f"{loc3.get('name', 'Bystander')}: {l3q}")
+    else:
+        loc_lines.append(f"Bystander ({district}): That thing made {place} feel colder when you named it out loud.")
+
+    # Clerk and moral lines (generic but grounded)
+    clerk_lines = [
+        f"Clerk ({place}): The signature exists. The signer does not.",
+        f"Clerk: I log what is handed to me. I do not log where it came from.",
+    ]
+    pet_lines = [] if target_type != "missing_pet" else [
+        "Owner: Please. Just bring them home. The rest does not matter.",
+        f"Owner: They always came back to {district}. That means something.",
+    ]
+
+    all_lines = sp_lines + hl_lines + rv_lines + loc_lines + clerk_lines + pet_lines
+    return all_lines
 
 
 def _fallback_plan(
@@ -475,6 +771,7 @@ def _fallback_plan(
     context: Dict[str, Any],
     dcs: Dict[str, int],
     rival_party: Dict[str, Any],
+    npc_seeds: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     spec = TARGET_TYPES[target_type]
     mission_context = _mission_context(mission)
@@ -504,7 +801,7 @@ def _fallback_plan(
         "retrieval_scene": {
             "location": context.get("name"),
             "read_aloud": f"{context.get('name', 'The place')} in {context.get('district', 'the district')} is quieter than it should be for somewhere that has what you need. You count the exits before you start looking for {object_text}.",
-            "current_holder": "someone who can be negotiated with, bypassed, or exposed",
+            "current_holder": _pick_holder_npc(context),
             "approach_options": RETRIEVAL_SHAPES[:4],
             "hazards": ["fragility", "bad paperwork", "watching rivals", "limited time"],
             "handling_rules": ["do not open it", "verify it before leaving", "record who touches it"],
@@ -512,16 +809,7 @@ def _fallback_plan(
         "rival_pressure": f"{rival_party.get('name')} may arrive late, offer a buyout, or try to claim the credit.",
         "moral_note": "none" if target_type in ("lost_gear", "misplaced_cargo", "missing_pet") else "There may be a better moral claimant, but the sponsor pays only for return.",
         "map_plan": {"mode": "none", "why": "Text areas are enough unless the DM wants a retrieval map."},
-        "dialogue_bank": [
-            "Sponsor: Payment is on return. Philosophy is unpaid.",
-            "Witness: I saw the mark. I did not say I saw who carried it.",
-            "Holder: Possession is not theft if nobody came looking.",
-            "Clerk: The signature exists. The signer does not.",
-            "Rival: We can both walk away paid if you stop being heroic.",
-            "Local: That thing made the room colder when you named it.",
-            "Sponsor: Damaged is not intact. Do not make me define those words.",
-            "Owner: Please, just bring them home.",
-        ],
+        "dialogue_bank": _build_fallback_dialogue(target_type, context, rival_party, npc_seeds),
         "outcome_table": {
             "intact": "Full pay.",
             "usable": "Reduced pay.",
@@ -542,8 +830,9 @@ def _normalize_plan(
     context: Dict[str, Any],
     dcs: Dict[str, int],
     rival_party: Dict[str, Any],
+    npc_seeds: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    fallback = _fallback_plan(mission, target_type, context, dcs, rival_party)
+    fallback = _fallback_plan(mission, target_type, context, dcs, rival_party, npc_seeds=npc_seeds)
     if not isinstance(data, dict):
         return fallback
 
@@ -658,7 +947,9 @@ def render_module(
     body += _card("Dialogue Bank", _ul(plan.get("dialogue_bank", [])), "#3a6898")
     body += _card("Outcomes", _outcome_table(plan) + f"<p><strong>Debrief:</strong> {_e(plan.get('debrief'))}</p>", "#2a6a2a")
     body += _card("Map Plan", f"<p>{_e(plan.get('map_plan'))}</p>", "#8a5a1f")
-    return _page(title, body, faction)
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
+    return _page(title, body, faction, mission_id=mission.get("id"))
 
 
 def render_session(mission: dict, plan: Dict[str, Any], dcs: Dict[str, int], reward: Dict[str, Any]) -> str:
@@ -670,7 +961,7 @@ def render_session(mission: dict, plan: Dict[str, Any], dcs: Dict[str, int], rew
     body += _card("Trail Checklist", "".join(f"<p><input type='checkbox'> {_e(b.get('clue'))} - {_e(b.get('skill'))} DC {_e(b.get('dc'))}</p>" for b in plan.get("trail", [])), "#3a6898")
     body += _card("Retrieval", "<p><input type='checkbox'> Target verified</p><p><input type='checkbox'> Target recovered</p><p><input type='checkbox'> Returned to sponsor</p><textarea rows='5' style='width:100%;font-family:inherit;' placeholder='Handling, damage, custody, witnesses...'></textarea>", "#2a6a2a")
     body += _card("Debrief", f"<p><strong>Reward:</strong> {_e(reward_text)}</p><select><option>Returned intact</option><option>Returned usable/damaged</option><option>Truth only</option><option>Returned to wrong holder</option><option>Lost or destroyed</option></select>", "#7b1e1e")
-    return _page(title, body, faction)
+    return _page(title, body, faction, mission_id=mission.get("id"))
 
 
 def _guides(
@@ -724,17 +1015,20 @@ async def build_recovery_module(mission: dict, out_dir: Optional[Path] = None) -
     context = _pick_context(target_type)
     rival_party = _pick_rival_party()
     reward = _reward_profile(target_type, mission)
+    npc_seeds = _npc_seeds(mission, context, rival_party)
 
     logger.info(
         f"[RECOVERY] Building {title!r} | type={target_type} | faction={faction} | "
         f"party={strength['party_size']} avg={strength['avg_level']}"
     )
 
-    plan = await _generate_plan(mission, target_type, context, dcs, strength, rival_party, reward)
+    plan = await _generate_plan(mission, target_type, context, dcs, strength, rival_party, reward, npc_seeds=npc_seeds)
 
-    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="recovery")
-    _html = render_module(mission, target_type, context, plan, dcs, strength, reward) + _ms([], [], _mimir_id or "")
+    _html = render_module(mission, target_type, context, plan, dcs, strength, reward)
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    _html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(_html, encoding="utf-8")
     (out_dir / "session.html").write_text(render_session(mission, plan, dcs, reward), encoding="utf-8")
 
@@ -750,15 +1044,38 @@ async def build_recovery_module(mission: dict, out_dir: Optional[Path] = None) -
             {"title": f"{title} — Trail & Outcomes","type": "custom",      "content": guide["chart"]},
         ])
 
+    # Pull a site map from the library (vault, archive, street — depends on target type)
+    _rec_maps: list = []
+    try:
+        from src.battle_map_library import copy_library_map_for_mission
+        from src.mission_builder.html_renderer import render_maps_page
+        _map_type = {
+            "evidence": "interior", "relic": "interior", "memory_identity": "interior",
+            "data_record": "interior", "misplaced_cargo": "interior",
+            "lost_gear": "dungeon", "missing_pet": "street",
+        }.get(target_type, "interior")
+        _rec_lib = copy_library_map_for_mission(
+            mission, out_dir / "maps" / "recovery_site.png",
+            mission_type="recovery", map_type=_map_type,
+            district=context.get("district", ""),
+        )
+        if _rec_lib:
+            _rec_maps = [_rec_lib]
+            (out_dir / "maps.html").write_text(
+                render_maps_page(title, faction, _rec_maps, "{}"), encoding="utf-8"
+            )
+    except Exception as _rec_me:
+        logger.warning(f"[RECOVERY] Library map failed: {_rec_me}")
+
     from src.mission_builder.html_renderer import render_index
     cr = mission_cr(mission)
-    index_html = render_index(title, faction, tier, cr, mission.get("player_name", "") or "Open", [], component_links(False), None, 0)
+    index_html = render_index(title, faction, tier, cr, mission.get("player_name", "") or "Open", [], component_links(bool(_rec_maps)), None, len(_rec_maps))
     index_path = out_dir / "index.html"
     index_path.write_text(index_html, encoding="utf-8")
 
     try:
-        from src.db_api import raw_execute
-        raw_execute("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="RECOVERY")
     except Exception as e:
         logger.warning(f"[RECOVERY] Could not write module_slug: {e}")
 

@@ -14,6 +14,7 @@ Both persist to MySQL via db_api.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
@@ -438,6 +439,7 @@ _SEED_ITEMS = [
 
 def _load_towerbay() -> List[Dict]:
     """Load TowerBay listings from database."""
+    _ensure_bid_schema()
     try:
         rows = raw_query("SELECT * FROM towerbay_auctions ORDER BY id")
         listings = []
@@ -488,6 +490,7 @@ def _save_towerbay(listings: List[Dict]) -> None:
 
 def _save_towerbay_item(item: Dict) -> None:
     """Save a single TowerBay item to database."""
+    _ensure_bid_schema()
     try:
         item_id = item.get("id")
         name = item.get("name", "Unknown Item")
@@ -649,9 +652,12 @@ def _award_sold_items(sold_items: List[Dict]) -> None:
     if not sold_items:
         return
     try:
-        acquisitions = get_global_state("towerbay_npc_acquisitions") or []
-        if not isinstance(acquisitions, list):
-            acquisitions = []
+        # One row per acquisition. This used to decode the whole list, append,
+        # and write back the last 100 -- a cap that existed only because the
+        # history had to fit in a column. Winner and faction are indexed now, so
+        # "what has the Iron Fang been buying" is a query.
+        from src.db_api import db as _db
+        acquisitions = []
         for item in sold_items:
             winner_name = (
                 item.get("npc_bidder_name")
@@ -670,15 +676,24 @@ def _award_sold_items(sold_items: List[Dict]) -> None:
                 "sold_at":      datetime.now().isoformat(),
             }
             acquisitions.append(record)
+            try:
+                _db.insert("towerbay_npc_acquisitions", {
+                    "item":       str(record["item"])[:200],
+                    "rarity":     record.get("rarity") or None,
+                    "winner":     str(record["winner"])[:200],
+                    "faction":    record.get("faction") or None,
+                    "final_bid":  record.get("final_bid") or 0,
+                    "sold_at":    datetime.now(),
+                    "created_at": datetime.now(),
+                })
+            except Exception as _ins:
+                logger.warning(f"TowerBay acquisition insert failed: {_ins}")
             logger.info(
                 f"🏆 TowerBay: {item.get('name','?')} sold to "
                 f"{winner_name} for {item.get('current_bid',0):,} EC"
             )
-        # Keep last 100 acquisition records
-        set_global_state("towerbay_npc_acquisitions", acquisitions[-100:])
-
         # Push won items to Mimir as NPC documents (best-effort)
-        _push_acquisitions_to_mimir(acquisitions[-len(sold_items):])
+        _push_acquisitions_to_mimir(acquisitions)
     except Exception as e:
         logger.warning(f"TowerBay award tracking error: {e}")
 
@@ -811,7 +826,7 @@ RULES:
         }
 
     except Exception as e:
-        logger.error(f"TowerBay new listing error: {e}")
+        logger.error(f"TowerBay new listing error: {type(e).__name__}: {e}")
         return None
 
 
@@ -935,7 +950,7 @@ def _mimir_item_to_listing(item: dict) -> Optional[Dict]:
 
 
 async def _fetch_random_mimir_item(existing_names: List[str]) -> Optional[Dict]:
-    """Pull one random rare+ item from Mimir catalog and build a listing."""
+    """Pull one random above-rare item from Mimir catalog and build a listing."""
     try:
         from src.mimir_client import get_mimir
         mimir = get_mimir()
@@ -944,10 +959,12 @@ async def _fetch_random_mimir_item(existing_names: List[str]) -> Optional[Dict]:
 
         existing_lower = {n.lower() for n in existing_names}
 
-        # Cycle through rarities with weighted probability
+        # Cycle through above-rare rarities with weighted probability.
+        # Lower-rarity catalog items now belong in the web-only TowerBot world shop,
+        # not the Discord auction board.
         rarities = random.choices(
-            ["rare", "very rare", "legendary"],
-            weights=[60, 30, 10],
+            ["very rare", "legendary", "artifact"],
+            weights=[65, 30, 5],
             k=3,  # try up to 3 rarities to find something not already listed
         )
 
@@ -1003,6 +1020,11 @@ async def tick_towerbay() -> tuple[List[Dict], List[Dict]]:
     Returns (ai_sold, player_sold) — lists of items that sold this tick.
     """
     from src.player_listings import tick_player_listings
+    try:
+        from src.towerbot_world_shop import restock_world_shop
+        await restock_world_shop()
+    except Exception as exc:
+        logger.debug(f"TowerBot world shop restock skipped: {exc}")
 
     # Load named NPC/party bidder pool once per tick
     bidder_pool = _load_npc_bidder_pool()
@@ -1051,7 +1073,8 @@ async def tick_towerbay() -> tuple[List[Dict], List[Dict]]:
         _save_towerbay(listings)
 
     # ── Player listings ────────────────────────────────────────────────────
-    player_sold = tick_player_listings()
+    # Run in a thread so a slow/hung MySQL call can't freeze the event loop
+    player_sold = await asyncio.to_thread(tick_player_listings)
 
     return ai_sold, player_sold
 
@@ -1425,8 +1448,8 @@ def format_towerbay_embeds():
 # Real-player bid engine
 # ---------------------------------------------------------------------------
 
-def _ensure_bid_columns() -> None:
-    """Idempotent: ensure towerbay_auctions has real-bidder columns."""
+def _ensure_bid_columns() -> bool:
+    """Idempotent: ensure towerbay_auctions has real-bidder columns. True on success."""
     try:
         cols = raw_query(
             "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
@@ -1454,15 +1477,24 @@ def _ensure_bid_columns() -> None:
                 INDEX idx_bidder  (bidder_id)
             )
         """)
+        return True
     except Exception as e:
         logger.warning(f"TowerBay bid column check: {e}")
+        return False
 
 
-# Run on import so the columns are always present
-try:
-    _ensure_bid_columns()
-except Exception as _e:
-    logger.warning("TowerBay bid column startup failed: %s", _e)
+_bid_schema_ready = False
+
+
+def _ensure_bid_schema() -> None:
+    """Run _ensure_bid_columns once per process, before the first TowerBay query.
+
+    It used to run on import, so merely importing this module (tests, tools,
+    the dashboard) altered the live schema. A failed check is retried next use.
+    """
+    global _bid_schema_ready
+    if not _bid_schema_ready:
+        _bid_schema_ready = _ensure_bid_columns()
 
 
 def _log_bid(
@@ -1474,6 +1506,7 @@ def _log_bid(
     successful: bool,
     proxy_max: Optional[int] = None,
 ) -> None:
+    _ensure_bid_schema()
     try:
         db.insert("towerbay_bids", {
             "listing_id":   str(listing_id),
@@ -1504,6 +1537,7 @@ def place_bid(
         new_price     int   — current bid after this action
         item_name     str
     """
+    _ensure_bid_schema()
     rows = raw_query(
         "SELECT * FROM towerbay_auctions WHERE id = %s AND status = 'active'", (listing_id,)
     )
@@ -1614,6 +1648,7 @@ def buy_now(listing_id: int, buyer_id: int, buyer_name: str) -> Dict:
     Immediately purchase a listing at its buy_now_price.
     Returns: {success, message, price, item_name}
     """
+    _ensure_bid_schema()
     rows = raw_query(
         "SELECT * FROM towerbay_auctions WHERE id = %s AND status = 'active'", (listing_id,)
     )
@@ -1657,6 +1692,7 @@ def buy_now(listing_id: int, buyer_id: int, buyer_name: str) -> Dict:
 
 def get_active_listings() -> List[Dict]:
     """Return active AI listings — used for autocomplete and /mybids."""
+    _ensure_bid_schema()
     try:
         rows = raw_query(
             "SELECT id, item_name, current_bid, buy_now_price, "
@@ -1671,6 +1707,7 @@ def get_active_listings() -> List[Dict]:
 
 def get_player_bids(player_id: int) -> List[Dict]:
     """Return all recent bids by a player across AI and player listings."""
+    _ensure_bid_schema()
     try:
         rows = raw_query(
             "SELECT tb.*, "

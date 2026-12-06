@@ -1,4 +1,4 @@
-﻿"""
+"""
 investigation_pipeline.py - Investigation mission modules.
 
 Investigation is a multi-day, skill-driven mission type. The party follows
@@ -14,6 +14,7 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
@@ -601,6 +602,19 @@ def _pick_suspects(roles: Dict[str, str]) -> List[Dict[str, str]]:
     return suspects
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "", tokens: int = 1800) -> str:
     messages = []
     if system:
@@ -610,7 +624,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1800) -> str:
         "model": OLLAMA_MODEL,
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.82, "num_predict": tokens},
+        "options": {"temperature": 0.82, "num_predict": tokens, "num_ctx": _fit_ctx(system + prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -621,7 +635,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1800) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=180.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -734,10 +748,178 @@ def _normalize_plan(
     plan["clue_web"] = _normalize_clue_web(plan.get("clue_web", []), fallback["clue_web"])
     plan.setdefault("long_rest_revelation", "None expected.")
     plan.setdefault("accusation_standard", fallback["accusation_standard"])
+
+    # Strip literal "None"/"null" strings from scalar fields
+    _NONE_STRINGS = {"none", "null", "n/a", ""}
+    for key in ("public_story", "true_story", "culprit_name", "culprit_motive",
+                "accusation_standard", "long_rest_revelation", "debrief"):
+        val = plan.get(key)
+        if isinstance(val, str) and val.strip().lower() in _NONE_STRINGS:
+            plan[key] = fallback.get(key, "")
+
     if _is_generic_plan(plan, _mission_context(mission)):
         logger.warning("[INVESTIGATION] Generated plan was too generic; using mission-specific fallback")
         return fallback
     return plan
+
+
+_INCIDENT_BELLS = [
+    "first bell", "second bell", "third bell", "fourth bell",
+    "midday bell", "evening bell", "late bell", "midnight bell",
+]
+
+_DAY_SLOTS = [
+    ("Early morning", "first bell to second bell"),
+    ("Mid-morning",   "second bell to third bell"),
+    ("Late morning",  "third bell to midday"),
+    ("Early afternoon","midday to second afternoon bell"),
+    ("Late afternoon", "second to fourth afternoon bell"),
+    ("Evening",        "evening bell to late bell"),
+    ("Night",          "late bell to midnight"),
+]
+
+_TRUTH_LEVELS = {
+    "actual culprit or proximate cause": ["HALF-TRUTH", "LIE", "HALF-TRUTH", "LIE", "HALF-TRUTH", "HALF-TRUTH"],
+    "obvious suspect":     ["TRUTH", "TRUTH", "LIE", "TRUTH", "TRUTH", "HALF-TRUTH"],
+    "sympathetic liar":    ["TRUTH", "LIE", "TRUTH", "TRUTH", "LIE", "TRUTH"],
+    "comic red herring":   ["TRUTH", "TRUTH", "TRUTH", "TRUTH", "TRUTH", "TRUTH"],
+    "dangerous unrelated secret": ["TRUTH", "HALF-TRUTH", "TRUTH", "LIE", "TRUTH", "TRUTH"],
+    "witness who saw part of it": ["TRUTH", "TRUTH", "TRUTH", "TRUTH", "TRUTH", "HALF-TRUTH"],
+    "good-reason hider":   ["TRUTH", "TRUTH", "LIE", "TRUTH", "TRUTH", "TRUTH"],
+    "faction pressure source": ["HALF-TRUTH", "TRUTH", "HALF-TRUTH", "TRUTH", "LIE", "TRUTH"],
+}
+
+
+async def _generate_suspect_timelines(
+    suspects: List[Dict[str, str]],
+    plan: Dict[str, Any],
+    mission: dict,
+    incident_time: str,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Generate a 6-entry witness timeline for each suspect.
+
+    Each entry: time, claim (what they say), voice (verbatim in their words),
+    dm_truth (TRUTH/HALF-TRUTH/LIE + DM note), verifiable (bool).
+
+    The culprit's entries deliberately mix half-truths with lies.
+    One entry per suspect is always the incident time specifically.
+    """
+    culprit_name = (plan.get("culprit_or_cause") or "").lower()
+    timelines: Dict[str, List[Dict[str, Any]]] = {}
+
+    # Pull some real locations for alibi variety
+    alibi_places: List[str] = []
+    try:
+        rows = _db_rows(
+            "SELECT name, district FROM gazetteer_places ORDER BY RAND() LIMIT 12"
+        )
+        alibi_places = [f"{r['name']} ({r['district']})" for r in rows if r.get("name")]
+    except Exception:
+        pass
+    if not alibi_places:
+        alibi_places = ["the market", "their district", "a contact's location", "their usual haunt"]
+
+    for suspect in suspects:
+        name      = suspect.get("name", "Unknown")
+        faction   = suspect.get("faction", "Independent")
+        role      = suspect.get("role", "")
+        case_role = suspect.get("case_role", "witness who saw part of it")
+        is_culprit = culprit_name and name.lower() == culprit_name
+
+        # Get NPC voice from DB if available
+        npc_quote = ""
+        npc_motivation = ""
+        try:
+            npc_rows = _db_rows(
+                "SELECT quote, motivation, oracle_notes FROM npcs WHERE LOWER(name) = LOWER(%s) LIMIT 1",
+                (name,),
+            )
+            if npc_rows:
+                npc_quote      = npc_rows[0].get("quote") or ""
+                npc_motivation = npc_rows[0].get("motivation") or ""
+        except Exception:
+            pass
+
+        truth_pattern = _TRUTH_LEVELS.get(case_role, ["TRUTH"] * 6)
+
+        # Build the 6 time slots — one is always the incident time
+        slots = list(_DAY_SLOTS)
+        # Replace one slot with the incident moment
+        incident_slot_idx = 2  # default: late morning
+        for i, (label, _) in enumerate(slots):
+            if any(bell in label.lower() for bell in incident_time.lower().split()):
+                incident_slot_idx = i
+                break
+        slots[incident_slot_idx] = (f"At the incident ({incident_time})", "the exact moment")
+
+        prompt = f"""You are writing interrogation-style witness timelines for a D&D investigation module.
+
+Suspect: {name}
+Faction: {faction}
+Role in case: {case_role}
+{'THIS IS THE ACTUAL CULPRIT.' if is_culprit else ''}
+{'Voice sample: ' + npc_quote if npc_quote else ''}
+{'Motivation: ' + npc_motivation[:120] if npc_motivation else ''}
+Incident time: {incident_time}
+Case: {mission.get('title', 'Investigation')}
+Case type: {plan.get('case_title', '')}
+Truth: {plan.get('truth', '')[:200]}
+Culprit or cause: {plan.get('culprit_or_cause', 'unknown')}
+
+Generate a day-of timeline with EXACTLY 6 entries. The entries cover the day the incident happened.
+One entry MUST be for the incident time exactly: "{incident_time}".
+
+{'CULPRIT RULES: Mix half-truths with lies so they sound credible. The culprit was present or nearby at the incident time but claims otherwise. Verifiable details (real places, real people) are mixed with false claims to make the story hard to pick apart.' if is_culprit else f'TRUTH PATTERN for this character (entry 1-6): {" / ".join(truth_pattern)} — follow this strictly.'}
+
+Return a JSON array of exactly 6 objects:
+[
+  {{
+    "time": "period label (e.g. Early morning)",
+    "claim": "what {name} claims they were doing — one sentence",
+    "voice": "their exact words as spoken to investigators — 1-2 sentences in their own voice, specific and character-consistent",
+    "dm_truth": "TRUTH / HALF-TRUTH / LIE — followed by a colon and a short DM note explaining the real situation",
+    "verifiable": true or false
+  }}
+]
+
+Available real locations for alibis: {', '.join(alibi_places[:6])}
+The entry for "{incident_time}" must always have verifiable=false for the culprit.
+Output only the JSON array. No preamble."""
+
+        raw = await _ollama(prompt, tokens=2000)
+        entries: List[Dict[str, Any]] = []
+
+        # Parse JSON array
+        if raw:
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+            m = re.search(r"\[[\s\S]*\]", raw)
+            if m:
+                try:
+                    parsed = json.loads(m.group())
+                    if isinstance(parsed, list):
+                        entries = parsed[:6]
+                except Exception:
+                    pass
+
+        # Fallback if LLM failed
+        if len(entries) < 6:
+            for i, (slot_label, slot_range) in enumerate(slots[len(entries):6]):
+                truth = truth_pattern[len(entries) + i] if len(entries) + i < len(truth_pattern) else "TRUTH"
+                is_incident = slot_label.startswith("At the incident")
+                place = random.choice(alibi_places)
+                entries.append({
+                    "time": slot_label,
+                    "claim": f"Was at {place}" if not is_incident else f"Was not near the incident — can provide no information about {incident_time}",
+                    "voice": npc_quote or f"I keep my own schedule. You can ask around.",
+                    "dm_truth": f"{truth}: DM-generated fallback — verify against case facts",
+                    "verifiable": not is_incident and truth == "TRUTH",
+                })
+
+        timelines[name] = entries
+        logger.info(f"[INVESTIGATION] Timeline generated for {name} ({case_role}, {'culprit' if is_culprit else 'suspect'})")
+
+    return timelines
 
 
 async def _generate_plan(
@@ -939,16 +1121,160 @@ def _clue_web(items: List[Any]) -> str:
     rows = []
     for item in items:
         if isinstance(item, dict):
+            skill = item.get("skill", "Investigation")
             check = ""
             if item.get("skill") or item.get("dc"):
-                check = f"Check: {item.get('skill', 'Investigation')} DC {item.get('dc', '')} | "
+                check = f"Check: {skill} DC {item.get('dc', '')} | "
+            proves  = item.get("proves", "")
+            setup   = item.get("setup") or f"Work the {skill} angle on this lead and read what it gives up."
+            success = item.get("success") or proves or "the clue is confirmed and the next lead opens up."
+            failure = item.get("failure") or "a misread sends the party to the wrong interpretation -- the clue still surfaces, but late or skewed."
             rows.append((
                 item.get("clue", ""),
-                f"{check}Source: {item.get('source', '')} | Proves: {item.get('proves', '')} | Unlocks: {item.get('unlocks', '')}",
+                f"{check}Source: {item.get('source', '')} | Unlocks: {item.get('unlocks', '')} | "
+                f"Setup: {setup} | On Success: {success} | On Failure: {failure}",
             ))
         else:
             rows.append(("Clue", str(item)))
     return _table(rows)
+
+
+def _security_detail(
+    mission: dict,
+    roles: Dict[str, str],
+    locations: List[Dict[str, str]],
+    suspects: List[Dict[str, str]],
+    strength: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Investigation-only security/recon layer for future stealth jobs."""
+    avg = int(strength.get("avg_level", 5))
+    dc_base = max(13, min(20, 11 + avg))
+    primary_location = locations[0] if locations else {"name": "the case site", "district": "unknown"}
+    primary_suspect = suspects[0] if suspects else {"name": roles.get("pressure", "the pressure faction")}
+    host = roles.get("pressure") or mission.get("opposing_faction") or roles.get("sponsor", "")
+    district = primary_location.get("district", "")
+    failed_recon = None
+    try:
+        rows = _db_rows(
+            "SELECT * FROM recon_dossiers WHERE outcome = 'failure' "
+            "AND (host_faction = %s OR district = %s) "
+            "ORDER BY created_at DESC LIMIT 1",
+            (host, district),
+        )
+        failed_recon = rows[0] if rows else None
+    except Exception:
+        failed_recon = None
+
+    heightened = bool(failed_recon)
+    heat_note = (
+        "Heightened security: a previous infiltration failed here or against this faction. "
+        "Guards are looking for social covers, forged papers, and repeated casing behavior."
+        if heightened else
+        "Normal security posture: suspicious but not yet in lockdown. Careful investigation can still become clean recon."
+    )
+    target_name = primary_suspect.get("name") or host or "the mark"
+    site_name = primary_location.get("name") or "the site"
+    return {
+        "site": site_name,
+        "district": district,
+        "host_faction": host,
+        "heightened": heightened,
+        "heat_note": heat_note,
+        "failed_recon_id": failed_recon.get("id") if failed_recon else None,
+        "layers": [
+            f"Public layer: clerks, neighbors, mourners, or staff at {site_name} notice repeated questions.",
+            f"Private layer: {host or 'the pressure faction'} controls keys, guest lists, back rooms, or witness access.",
+            f"Evidence layer: a record, route, or routine around {target_name} can be converted into follow-up recon.",
+            "Response layer: if the party is identified, future infiltration, heist, or assassination starts one heat step higher.",
+        ],
+        "checks": [
+            {"route": "Infiltration setup", "check": "Insight or Deception", "dc": dc_base, "finds": "which cover identity would survive first contact"},
+            {"route": "Heist setup", "check": "Investigation or Perception", "dc": dc_base + 1, "finds": "where the valuable record, object, or leverage is actually kept"},
+            {"route": "Assassination setup", "check": "Insight or Survival", "dc": dc_base + 1, "finds": "the mark's routine, escort habit, or safest surveillance angle"},
+        ],
+        "followups": [
+            "A clean investigation can seed an infiltration with a believable cover.",
+            "Recovered floor/routine evidence can seed a heist with a known security layer.",
+            "A proven suspect routine can seed an assassination with surveillance already done.",
+        ],
+    }
+
+
+def _security_detail_html(detail: Dict[str, Any]) -> str:
+    check_rows = "".join(
+        f'<tr><td style="padding:6px 8px;font-weight:bold;">{_e(c.get("route"))}</td>'
+        f'<td style="padding:6px 8px;">{_e(c.get("check"))} DC {int(c.get("dc", 14))}</td>'
+        f'<td style="padding:6px 8px;">{_e(c.get("finds"))}</td></tr>'
+        for c in detail.get("checks", [])
+    )
+    failed = (
+        f'<p style="font-size:12px;color:#7b1e1e;"><strong>Failed recon link:</strong> dossier #{int(detail.get("failed_recon_id"))}</p>'
+        if detail.get("failed_recon_id") else ""
+    )
+    return (
+        f'<p><strong>Site:</strong> {_e(detail.get("site"))} ({_e(detail.get("district"))})<br>'
+        f'<strong>Security holder:</strong> {_e(detail.get("host_faction"))}<br>'
+        f'<strong>Posture:</strong> {_e(detail.get("heat_note"))}</p>'
+        f'{failed}'
+        f'<h4 style="margin:10px 0 4px;">Layers To Investigate</h4>'
+        f'{_list(detail.get("layers", []))}'
+        f'<h4 style="margin:10px 0 4px;">Recon Checks For Follow-up Jobs</h4>'
+        f'<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        f'<thead><tr style="background:#eee;"><th style="padding:6px 8px;text-align:left;">Follow-up</th>'
+        f'<th style="padding:6px 8px;text-align:left;">Check</th>'
+        f'<th style="padding:6px 8px;text-align:left;">Intel Found</th></tr></thead>'
+        f'<tbody>{check_rows}</tbody></table>'
+        f'<h4 style="margin:10px 0 4px;">Butterfly Effects</h4>'
+        f'{_list(detail.get("followups", []))}'
+    )
+
+
+def _render_suspect_timeline(name: str, entries: List[Dict[str, Any]]) -> str:
+    """Render one suspect's day-of timeline as a DM reference table."""
+    if not entries:
+        return "<p><em>No timeline generated.</em></p>"
+
+    _TRUTH_COLORS = {
+        "TRUTH":      ("#2a6a2a", "✓"),
+        "HALF-TRUTH": ("#8a5a1f", "~"),
+        "LIE":        ("#7b1e1e", "✗"),
+    }
+
+    rows = ""
+    for entry in entries:
+        dm_truth_raw = entry.get("dm_truth", "TRUTH: unverified")
+        truth_tag    = "TRUTH"
+        for tag in ("HALF-TRUTH", "LIE", "TRUTH"):
+            if dm_truth_raw.upper().startswith(tag):
+                truth_tag = tag
+                break
+        color, symbol = _TRUTH_COLORS.get(truth_tag, ("#555", "?"))
+        dm_note = dm_truth_raw.split(":", 1)[1].strip() if ":" in dm_truth_raw else dm_truth_raw
+
+        verifiable = entry.get("verifiable", False)
+        ver_badge  = '<span style="font-size:10px;background:#3a6898;color:#fff;border-radius:3px;padding:1px 5px;margin-left:6px;">verifiable</span>' if verifiable else ""
+
+        rows += (
+            f'<tr style="border-bottom:1px solid #e8dcc8;">'
+            f'<td style="padding:6px 8px;font-weight:600;white-space:nowrap;font-size:12px;">{_e(entry.get("time",""))}</td>'
+            f'<td style="padding:6px 8px;font-size:13px;">{_e(entry.get("claim",""))}{ver_badge}</td>'
+            f'<td style="padding:6px 8px;font-style:italic;font-size:13px;color:#333;">"{_e(entry.get("voice",""))}"</td>'
+            f'<td style="padding:6px 8px;font-size:11px;color:{color};white-space:nowrap;font-weight:bold;">'
+            f'{symbol} {truth_tag}</td>'
+            f'<td style="padding:6px 8px;font-size:11px;color:{color};">{_e(dm_note)}</td>'
+            f'</tr>'
+        )
+
+    return (
+        f'<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        f'<thead><tr style="background:#2a2218;color:#e8dcc8;">'
+        f'<th style="padding:6px 8px;text-align:left;white-space:nowrap;">Time</th>'
+        f'<th style="padding:6px 8px;text-align:left;">What they claim</th>'
+        f'<th style="padding:6px 8px;text-align:left;">Their words</th>'
+        f'<th style="padding:6px 8px;text-align:left;">DM truth</th>'
+        f'<th style="padding:6px 8px;text-align:left;">DM note</th>'
+        f'</tr></thead><tbody>{rows}</tbody></table>'
+    )
 
 
 def render_investigation_module(
@@ -961,6 +1287,8 @@ def render_investigation_module(
     suspects: List[Dict[str, str]],
     leads: List[Dict[str, Any]],
     strength: Dict[str, Any],
+    security_detail: Optional[Dict[str, Any]] = None,
+    suspect_timelines: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> str:
     title = mission.get("title") or plan.get("case_title") or "Investigation"
     fc = _faction_color(roles["sponsor"])
@@ -981,6 +1309,8 @@ def render_investigation_module(
         ("Twist", plan.get("twist", "")),
     ]), "#8a5a1f")
     body += _card("Live Party Scaling", f"<p>{_e(_party_scaling_note(strength))}</p>", "#3a6898")
+    if security_detail:
+        body += _card("Security Detail - Follow-up Recon", _security_detail_html(security_detail), "#7b1e1e")
     body += _card("Multi-Day Timeline", _list(plan.get("timeline", []), ordered=True), "#555")
     body += _card("Core Clue Web", _clue_web(plan.get("clue_web", [])), "#2a6a2a")
     body += _card("Scene Secrets", _list(plan.get("scene_secrets", []), ordered=False), "#8a5a1f")
@@ -995,6 +1325,19 @@ def render_investigation_module(
     body += _card("Long-Rest Revelation", f"<p>{_e(plan.get('long_rest_revelation', 'None expected.'))}</p><p><strong>Use rarely:</strong> only when the table needs a late-night connection, omen, remembered detail, or witness message.</p>", "#3a6898")
     body += _card("No Tactical Map", "<p>No map generated. Run this through area and room descriptions: who is present, what feels off, what changes after the party leaves, what gets missed if they rush, and sensory details that can become evidence.</p>", "#7b1e1e")
     body += _card("Suspect Board", _suspect_board(suspects), "#555")
+    if suspect_timelines:
+        for s in suspects:
+            s_name = s.get("name", "")
+            timeline = suspect_timelines.get(s_name)
+            if timeline:
+                case_role = s.get("case_role", s.get("role", "witness"))
+                is_culprit = "culprit" in case_role.lower() or "cause" in case_role.lower()
+                tl_color = "#7b1e1e" if is_culprit else "#3a6898"
+                body += _card(
+                    f"Witness Timeline — {s_name} ({case_role})",
+                    _render_suspect_timeline(s_name, timeline),
+                    tl_color,
+                )
     for i, lead in enumerate(leads, 1):
         body += _lead_card(lead, i, fc if i % 2 else "#8a5a1f")
     body += _card("Evidence Board", _evidence_board(), "#555")
@@ -1007,6 +1350,8 @@ def render_investigation_module(
         ("Bad headline", "Faction pressure rises; a formal complaint or watcher may appear."),
         ("Public reveal", "The final accusation becomes part of the city story, for good or ill."),
     ]), "#3a6898")
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, roles["sponsor"])
 
 
@@ -1018,6 +1363,8 @@ def render_investigation_session(
     suspects: List[Dict[str, str]],
     leads: List[Dict[str, Any]],
     strength: Dict[str, Any],
+    security_detail: Optional[Dict[str, Any]] = None,
+    suspect_timelines: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> str:
     title = mission.get("title") or plan.get("case_title") or "Investigation"
     fc = _faction_color(roles["sponsor"])
@@ -1040,8 +1387,22 @@ def render_investigation_session(
         ("Party", _party_scaling_note(strength)),
     ]), fc)
     body += _card("Core Clue Web", _clue_web(plan.get("clue_web", [])), "#2a6a2a")
+    if security_detail:
+        body += _card("Security Detail", _security_detail_html(security_detail), "#7b1e1e")
     body += _card("Leads", f"<ul>{lead_checks}</ul>", "#8a5a1f")
     body += _card("Suspects", f"<ul>{suspect_checks}</ul>", "#555")
+    if suspect_timelines:
+        for s in suspects:
+            s_name = s.get("name", "")
+            timeline = suspect_timelines.get(s_name)
+            if timeline:
+                case_role = s.get("case_role", s.get("role", "witness"))
+                is_culprit = "culprit" in case_role.lower() or "cause" in case_role.lower()
+                body += _card(
+                    f"Witness Timeline — {s_name}",
+                    _render_suspect_timeline(s_name, timeline),
+                    "#7b1e1e" if is_culprit else "#3a6898",
+                )
     body += _card("Evidence Board", _evidence_board(), "#555")
     body += _card("Resolution", '<p><strong>Final theory:</strong></p><textarea rows="3" style="width:100%;font-family:inherit;"></textarea><p><strong>Accusation / reveal:</strong> <select><option>Private sponsor report</option><option>Public accusation</option><option>TNN leak</option><option>Tower Authority handoff</option><option>Quiet bargain</option><option>Protective cover-up</option></select></p>', "#2a6a2a")
     return _page(title, body, roles["sponsor"])
@@ -1069,15 +1430,37 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
     plan_task = asyncio.create_task(_generate_plan(mission, case_type, roles, tones, seeds, locations, suspects, strength))
     leads = _build_leads(case_type, locations, suspects, strength)
     plan = await plan_task
+    security_detail = _security_detail(mission, roles, locations, suspects, strength)
+
+    # Determine incident time from plan or fall back to a canonical bell
+    _incident_time = plan.get("incident_time") or "third bell"
+    for _tl_entry in plan.get("timeline", []):
+        if isinstance(_tl_entry, str) and any(b in _tl_entry.lower() for b in ("bell", "morning", "midday", "evening", "night")):
+            _words = _tl_entry.split()
+            _incident_time = " ".join(_words[:4]) if len(_words) >= 2 else _incident_time
+            break
+
+    # Generate per-suspect timelines (one LLM call per suspect)
+    suspect_timelines: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        suspect_timelines = await _generate_suspect_timelines(suspects, plan, mission, _incident_time)
+        logger.info(f"[INVESTIGATION] Witness timelines generated for {len(suspect_timelines)} suspects")
+    except Exception as _te:
+        logger.warning(f"[INVESTIGATION] Timeline generation failed: {_te}")
 
     logger.info(f"[INVESTIGATION] Building {title!r} | case={case_type} | sponsor={roles['sponsor']}")
 
-    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="investigation")
-    module_html = render_investigation_module(mission, case_type, roles, tones, plan, locations, suspects, leads, strength)
-    module_html += _ms([], [], _mimir_id or "")
+    module_html = render_investigation_module(mission, case_type, roles, tones, plan, locations, suspects, leads, strength,
+                                              security_detail=security_detail,
+                                              suspect_timelines=suspect_timelines)
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
-    session_html = render_investigation_session(mission, case_type, roles, plan, suspects, leads, strength)
+    session_html = render_investigation_session(mission, case_type, roles, plan, suspects, leads, strength,
+                                               security_detail=security_detail,
+                                               suspect_timelines=suspect_timelines)
     (out_dir / "session.html").write_text(session_html, encoding="utf-8")
 
     from src.mission_builder.boxset_utils import component_links, write_component
@@ -1092,6 +1475,15 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
         f"- Long-rest revelation: {plan.get('long_rest_revelation', '')}\n\n"
         f"### Accusation Standard\n"
         f"{plan.get('accusation_standard', '')}\n\n"
+        f"### Security Detail / Follow-up Recon\n"
+        f"- Site: {security_detail.get('site')} ({security_detail.get('district')})\n"
+        f"- Security holder: {security_detail.get('host_faction')}\n"
+        f"- Posture: {security_detail.get('heat_note')}\n"
+        + "\n".join(
+            f"- {c.get('route')}: {c.get('check')} DC {c.get('dc')} -> {c.get('finds')}"
+            for c in security_detail.get("checks", [])
+        )
+        + "\n\n"
         f"### Core Clue Web\n"
         + "\n".join(
             f"- {c.get('clue', c) if isinstance(c, dict) else c}: "
@@ -1119,6 +1511,8 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
         f"{plan.get('accusation_standard', '')}\n\n"
         f"### Known Leads\n"
         + "\n".join(f"- {lead.get('label')}: {lead.get('focus', lead.get('label', 'Investigate this lead.'))}" for lead in leads)
+        + "\n\n### Security Awareness\n"
+        + f"{security_detail.get('heat_note')}\n"
         + "\n\nUse skills, interviews, area descriptions, and evidence board notes. No tactical map is expected."
     )
     chart_md = (
@@ -1136,6 +1530,11 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
         + "\n\n"
         f"### Failure Costs\n"
         + "\n".join(f"- {s}" for s in FAILURE_COSTS)
+        + "\n\n### Security Detail Checks\n"
+        + "\n".join(
+            f"- {c.get('route')}: {c.get('check')} DC {c.get('dc')} -> {c.get('finds')}"
+            for c in security_detail.get("checks", [])
+        )
         + "\n\n### Resolution Options\n"
         + "\n".join(f"- {s}" for s in plan.get("resolution", RESOLUTIONS))
         + "\n\n### TNN / Public Pressure\n"
@@ -1150,7 +1549,38 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
             {"title": f"{title} — DM Notes",           "type": "dm_notes",    "content": dm_md},
             {"title": f"{title} — Evidence & Resolution","type": "custom",    "content": chart_md},
         ])
-    box_components = component_links(has_maps=False)
+    # NPC knowledge cards for all named suspects + witnesses
+    try:
+        from src.mission_builder.npc_knowledge_cards import build_npc_cards_html
+        from src.mission_builder.html_renderer import render_component as _rc
+        suspect_names = [s.get("name","") for s in plan.get("suspects", suspects) if s.get("name")]
+        extra_names   = [roles.get("sponsor",""), mission.get("npc_giver","")]
+        cards_html = build_npc_cards_html([], mission, extra_names=suspect_names + extra_names)
+        if cards_html:
+            _npc_page = _rc("NPC Reference", title, "", roles["sponsor"]).replace("</body>", cards_html + "</body>")
+            (out_dir / "npcs.html").write_text(_npc_page, encoding="utf-8")
+    except Exception as _npc_e:
+        logger.warning(f"[INVESTIGATION] NPC cards failed: {_npc_e}")
+
+    # Pull a crime-scene or meeting-place map from the library
+    _inv_maps: list = []
+    try:
+        from src.battle_map_library import copy_library_map_for_mission
+        from src.mission_builder.html_renderer import render_maps_page
+        _district = (locations[0].get("district", "") if locations else "")
+        _lib = copy_library_map_for_mission(mission, out_dir / "maps" / "scene.png",
+                                            mission_type="investigation", map_type="interior", district=_district)
+        if _lib:
+            _inv_maps = [_lib]
+            (out_dir / "maps.html").write_text(
+                render_maps_page(title, roles["sponsor"], _inv_maps, "{}"), encoding="utf-8"
+            )
+    except Exception as _me:
+        logger.warning(f"[INVESTIGATION] Library map failed: {_me}")
+
+    box_components = component_links(has_maps=bool(_inv_maps))
+    if _inv_maps:
+        box_components.append(("maps", "maps.html"))
 
     try:
         from src.mission_builder.html_renderer import render_index
@@ -1163,7 +1593,7 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
             chapters=[],
             components=box_components,
             chart_pack=None,
-            map_count=0,
+            map_count=len(_inv_maps),
         )
         index_path = out_dir / "index.html"
         index_path.write_text(index_html, encoding="utf-8")
@@ -1172,8 +1602,8 @@ async def build_investigation_module(mission: dict, out_dir: Optional[Path] = No
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="INVESTIGATION")
     except Exception as e:
         logger.warning(f"[INVESTIGATION] Could not write module_slug: {e}")
 

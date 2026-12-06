@@ -1,5 +1,7 @@
 """Economy commands — /finances, /prices, /bid, /buynow, /mybids."""
 
+from src.gpu_queue import text_post
+import asyncio
 import os
 import discord
 from discord import app_commands
@@ -108,7 +110,7 @@ def setup(client):
 
         from src.tower_rag import search_docs
         try:
-            hits = search_docs(query, top_k=5)
+            hits = await asyncio.to_thread(search_docs, query, 5)
             context_block = "\n\n".join(hits) if hits else "(No matching entries found in campaign docs.)"
         except Exception as e:
             logger.warning(f"/prices RAG error: {e}")
@@ -144,7 +146,7 @@ RULES:
                 return
 
             async with httpx.AsyncClient(timeout=60.0) as http:
-                resp = await http.post(ollama_url, json={
+                resp = await text_post(http, ollama_url, json={
                     "model": ollama_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
@@ -260,7 +262,7 @@ RULES:
         interaction: discord.Interaction, current: str
     ):
         from src.tower_economy import get_active_listings
-        from src.player_listings import _load_listings
+        from src.player_listings import _load_active_listings
 
         choices = []
         # AI listings
@@ -273,9 +275,7 @@ RULES:
                 choices.append(app_commands.Choice(name=label[:100], value=lid))
 
         # Player listings
-        for pl in _load_listings():
-            if pl.get("status") != "active":
-                continue
+        for pl in _load_active_listings():
             lid   = pl.get("id", "")
             name  = pl.get("item_name", "?")[:30]
             bid   = pl.get("current_bid", 0)
@@ -345,7 +345,7 @@ RULES:
     @buynow_command.autocomplete("lot")
     async def buynow_lot_autocomplete(interaction: discord.Interaction, current: str):
         from src.tower_economy import get_active_listings
-        from src.player_listings import _load_listings
+        from src.player_listings import _load_active_listings
 
         choices = []
         for row in get_active_listings():
@@ -357,8 +357,8 @@ RULES:
             label = f"Lot #{lid} — {name} · Buy Now {price:,} EC"
             if not current or current.lower() in label.lower():
                 choices.append(app_commands.Choice(name=label[:100], value=lid))
-        for pl in _load_listings():
-            if pl.get("status") != "active" or not pl.get("buy_now_price"):
+        for pl in _load_active_listings():
+            if not pl.get("buy_now_price"):
                 continue
             lid   = pl.get("id", "")
             name  = pl.get("item_name", "?")[:30]

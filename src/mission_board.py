@@ -1,4 +1,4 @@
-﻿"""
+"""
 mission_board.py — Tower of Last Chance live mission board.
 
 Posts AI-generated missions to a dedicated Discord channel.
@@ -6,7 +6,7 @@ Each mission has a tiered expiry (1-190 days based on type).
 Expired missions get a resolution post. State persists across restarts.
 
 Channel: MISSION_BOARD_CHANNEL_ID (set in .env)
-Storage: campaign_docs/mission_memory.json
+Storage: missions table (MySQL)
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from src.log import logger
-from src.db_api import raw_query, raw_execute, db
+from src.db_api import raw_query, raw_execute, db, get_global_state
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "campaign_docs"
 
@@ -51,9 +51,30 @@ BOARD_MAX_AGE_DAYS = 5
 PERSONAL_RESCIND_AGE_DAYS = 4     # eligible after this many days sitting unclaimed
 PERSONAL_RESCIND_CHANCE   = 0.12  # per hourly check (~3 rolls/day ≈ 32% daily chance)
 
-# Board caps — bot will not post new missions if active count meets these
-MAX_ACTIVE_NORMAL   = 30   # non-personal, unresolved missions
+# Board caps — bot will not post new missions if active count meets these.
+# Normal cap is env-configurable so the board can stay busier while NPC parties
+# keep rotating claimed jobs through the story.
+MAX_ACTIVE_NORMAL   = int(os.getenv("MISSION_BOARD_MAX_ACTIVE_NORMAL", "45"))   # non-personal, unresolved missions
 MAX_ACTIVE_PERSONAL = 3    # per-character personal missions active at once
+
+PUBLIC_HEALTH_ARC_STATE_KEY = "public_health_arcs"
+PUBLIC_HEALTH_MISSION_FACTIONS = [
+    "Patchwork Saints",
+    "Glass Sigil",
+    "Wardens of Ash",
+    "Adventurers Guild",
+    "Tower Authority / FTA",
+]
+PUBLIC_HEALTH_MISSION_TYPES = [
+    "Investigation",
+    "Rescue",
+    "Escort",
+    "Recovery",
+    "Gather",
+    "Defense",
+    "Negotiation",
+    "Strange Occurrences",
+]
 
 # Reaction emojis for player/DM interaction
 EMOJI_CLAIM    = "⚔️"   # any player reacts to claim a mission
@@ -129,12 +150,48 @@ async def _get_results_channel(client, fallback_channel=None):
 # Tier expiry ranges (days)
 # ---------------------------------------------------------------------------
 
+# Numeric difficulty 1-10 → (min_days, max_days) expiry window.
+# Difficulty 5 is the standard baseline (party CR +4).
+# Lower difficulty = shorter contract window (routine work).
+# Higher difficulty = longer window (epic undertakings linger on the board).
+DIFFICULTY_EXPIRY = {
+    1:  (1,   7),    # Trivial
+    2:  (1,   7),    # Easy
+    3:  (3,  14),    # Moderate
+    4:  (7,  30),    # Standard
+    5:  (7,  30),    # Challenging (baseline)
+    6:  (14, 45),    # Hard
+    7:  (30, 90),    # Severe
+    8:  (45, 120),   # Deadly
+    9:  (60, 150),   # Extreme
+    10: (90, 190),   # Legendary
+}
+
+DEFAULT_EXPIRY = (7, 30)
+
+# Personal mission expiry — longer to account for real-life scheduling
+PERSONAL_DIFFICULTY_EXPIRY = {
+    1:  (14,  30),
+    2:  (14,  30),
+    3:  (21,  45),
+    4:  (30,  60),
+    5:  (30,  60),
+    6:  (45,  90),
+    7:  (60,  90),
+    8:  (60, 120),
+    9:  (75, 150),
+    10: (90, 190),
+}
+PERSONAL_DEFAULT_EXPIRY = (30, 60)
+
+# Legacy string-keyed expiry — kept so old DB missions loaded without a numeric
+# difficulty field still get reasonable expiry values.
 TIER_EXPIRY = {
     "local":        (1,   7),
     "patrol":       (1,   7),
     "escort":       (7,  30),
     "standard":     (7,  30),
-    "investigation":(7, 30),
+    "investigation":(7,  30),
     "rift":         (30, 90),
     "dungeon":      (30, 90),
     "dungeon-delve":(30, 90),
@@ -145,10 +202,6 @@ TIER_EXPIRY = {
     "tower":        (90, 190),
     "high-stakes":  (60, 120),
 }
-
-DEFAULT_EXPIRY = (7, 30)
-
-# Personal mission expiry — longer to account for real-life scheduling
 PERSONAL_TIER_EXPIRY = {
     "local":        (14,  30),
     "patrol":       (14,  30),
@@ -165,7 +218,6 @@ PERSONAL_TIER_EXPIRY = {
     "tower":        (90, 190),
     "high-stakes":  (60, 120),
 }
-PERSONAL_DEFAULT_EXPIRY = (30, 60)
 
 # How long between personal mission cycles (seconds) — 1 to 3 days per character
 PERSONAL_MISSION_MIN = 1 * 24 * 60 * 60
@@ -194,27 +246,28 @@ REWARD FORMULA: base 150 EC × 1.1^CR × 1.2^diff_level  (CR = party level + enc
 
 TYPICAL REWARD RANGES (at standard party CR for each tier):
   EC (Essence Coins — the main reward):
-    local/patrol       (🟢 CR 2):  105–195 EC
-    standard/escort    (🟡 CR 4):  155–285 EC
-    investigation      (🟡 CR 4):  155–285 EC
-    dungeon/rift/major (🟠 CR 6):  225–415 EC
-    inter-guild        (🔴 CR 9):  430–800 EC
-    high-stakes        (🔴 CR 11): 570–1050 EC
-    epic               (🟣 CR 15): 1010–1880 EC
-    divine/tower       (🟣 CR 19): 1490–2760 EC
+    local/patrol       (🟢 CR 2):  105—195 EC
+    standard/escort    (🟡 CR 4):  155—285 EC
+    investigation      (🟡 CR 4):  155—285 EC
+    dungeon/rift/major (🟠 CR 6):  225—415 EC
+    inter-guild        (🔴 CR 9):  430—800 EC
+    high-stakes        (🔴 CR 11): 570—1050 EC
+    epic               (🟣 CR 15): 1010—1880 EC
+    divine/tower       (🟣 CR 19): 1490—2760 EC
 
   Kharma (faith energy — rare, most missions omit it entirely):
     local/patrol: none (do NOT award Kharma for small jobs)
-    standard/escort: 15–38 Kharma (optional)
-    investigation/dungeon/rift: 20–52 Kharma (optional)
-    inter-guild/high-stakes: 57–106 Kharma
-    epic/divine/tower: 135–280 Kharma
+    standard/escort: 15—38 Kharma (optional)
+    investigation/dungeon/rift: 20—52 Kharma (optional)
+    inter-guild/high-stakes: 57—106 Kharma
+    epic/divine/tower: 135—280 Kharma
     HARD CEILING: 1200 Kharma maximum, ever.
 
-  Legend Points (LP): epic/divine/tower only — 1–5 LP maximum.
+  Legend Points (LP): epic/divine/tower only — 1—5 LP maximum.
 
 FACTIONS (use ONLY these — do not invent new factions under any circumstances):
-Iron Fang Consortium (relics/smuggling, Serrik Dhal), Argent Blades (glory/arena, Lady Cerys Valemont),
+Iron Fang Consortium (orthodox relics + infrastructure, Serrik Dhal -- amenable, deals straight),
+Iron Fang Syndicate (protection rackets, loan-sharking, TowerBay stock manipulation, Sera Voss -- Serrik's breakaway rival; the two Iron Fang factions are at open civil war), Argent Blades (glory/arena, Lady Cerys Valemont),
 Wardens of Ash (city defence, Captain Havel Korin), Serpent Choir (divine contracts, High Apostle Yzura),
 Obsidian Lotus (black market, The Widow), Glass Sigil (arcane archivists, Senior Archivist Pell),
 Patchwork Saints (Warrens protectors), Adventurers Guild (quest hub, Mari Fen),
@@ -262,27 +315,130 @@ def _load_missions() -> List[dict]:
                 _msg_id = _raw_mid
             _created_at = row.get("created_at")
             _posted_at  = row.get("posted_at") or mission_data.get("posted_at")
+            _expires_at = row.get("expires_at") or mission_data.get("expires_at")
             mission = {
                 **mission_data,
                 "id": row.get("id"),
                 "title": row.get("title") or mission_data.get("title", "Unknown"),
                 "faction": row.get("faction") or mission_data.get("faction", ""),
                 "tier": row.get("tier") or mission_data.get("tier", "standard"),
+                # Authoritative column; most older rows have no `difficulty`
+                # inside mission_json at all.
+                "difficulty": row.get("difficulty") or mission_data.get("difficulty"),
                 "status": row.get("status") or "active",
                 "message_id": _msg_id,
+                "player_claimer": row.get("claimed_by") or mission_data.get("player_claimer", ""),
                 "created_at": str(_created_at) if _created_at else mission_data.get("created_at"),
                 "posted_at":  str(_posted_at)  if _posted_at  else mission_data.get("posted_at"),
+                # These are real columns that this merge never named, so they
+                # were being read out of the mirror -- `expires_at` on 739 of
+                # 1087 rows. Column first, blob only as the legacy fallback.
+                "expires_at":   str(_expires_at) if _expires_at else mission_data.get("expires_at"),
+                "description":  row.get("description")  or mission_data.get("description", ""),
+                "reward_ec":    row.get("reward_ec")    or mission_data.get("reward_ec"),
+                "npc_giver":    row.get("npc_giver")    or mission_data.get("npc_giver", ""),
+                "module_slug":  row.get("module_slug")  or mission_data.get("module_slug", ""),
+                "completed_at": str(row["completed_at"]) if row.get("completed_at")
+                                else mission_data.get("completed_at"),
             }
             # Map DB status to legacy flags
             status = row.get("status", "active")
             mission["resolved"] = status in ("resolved", "completed", "failed", "expired")
             mission["completed"] = status == "completed"
             mission["failed"] = status == "failed"
+            mission["claimed"] = status == "claimed" or bool(mission.get("claimed"))
+            mission["npc_claimed"] = status == "claimed" and bool(mission.get("npc_claimed"))
             missions.append(mission)
         return missions
     except Exception as e:
         logger.error(f"Mission load error: {e}")
         return []
+
+
+def _load_mission_by_id(mission_id: int) -> Optional[dict]:
+    """Load one mission by DB id without scanning the whole mission table."""
+    try:
+        rows = raw_query("SELECT * FROM missions WHERE id=%s LIMIT 1", (int(mission_id),)) or []
+        if not rows:
+            return None
+        row = rows[0]
+        mission_data = row.get("mission_json")
+        if mission_data is None:
+            mission_data = {}
+        elif isinstance(mission_data, str):
+            mission_data = json.loads(mission_data) if mission_data else {}
+        _raw_mid = row.get("message_id") or mission_data.get("message_id")
+        try:
+            _msg_id = int(_raw_mid) if _raw_mid is not None else None
+        except (ValueError, TypeError):
+            _msg_id = _raw_mid
+        _created_at = row.get("created_at")
+        _posted_at = row.get("posted_at") or mission_data.get("posted_at")
+        mission = {
+            **mission_data,
+            "id": row.get("id"),
+            "title": row.get("title") or mission_data.get("title", "Unknown"),
+            "faction": row.get("faction") or mission_data.get("faction", ""),
+            "tier": row.get("tier") or mission_data.get("tier", "standard"),
+            # The column is authoritative and always populated; mission_json is
+            # missing `difficulty` on most older rows, so a pipeline reading only
+            # the blob saw no difficulty at all and scaled to the default.
+            "difficulty": row.get("difficulty") or mission_data.get("difficulty"),
+            "status": row.get("status") or "active",
+            "message_id": _msg_id,
+            "player_claimer": row.get("claimed_by") or mission_data.get("player_claimer", ""),
+            "created_at": str(_created_at) if _created_at else mission_data.get("created_at"),
+            "posted_at": str(_posted_at) if _posted_at else mission_data.get("posted_at"),
+        }
+        status = row.get("status", "active")
+        mission["resolved"] = status in ("resolved", "completed", "failed", "expired")
+        mission["completed"] = status == "completed"
+        mission["failed"] = status == "failed"
+        mission["claimed"] = status == "claimed" or bool(mission.get("claimed"))
+        mission["npc_claimed"] = status == "claimed" and bool(mission.get("npc_claimed"))
+        return mission
+    except Exception as e:
+        logger.error(f"Mission load error for id {mission_id}: {e}")
+        return None
+
+
+# Keys that must NEVER be written into missions.mission_json.
+#
+# Each is a real column on the row being written in the same statement. The
+# duplicate copy drifts immediately: `expires_at` disagreed with its column on
+# 739 of 1087 rows, and `difficulty` is the one that bit hardest -- it is absent
+# from the blob on ~2/3 of rows, so any reader taking it from here silently got
+# nothing and a difficulty 9 contract shipped as a 5.
+#
+# What legitimately STAYS is schemaless mission content: body, reward, type,
+# contact, public_text, opposing_faction, location, and the claim/resolution
+# flags (claimed, npc_claimed, player_claimer, completed, failed, resolved).
+_MISSION_BLOB_EXCLUDE = frozenset({
+    "id", "title", "description", "difficulty", "faction", "npc_giver", "status",
+    "reward_ec", "tier", "posted_at", "expires_at", "created_at", "completed_at",
+    "claimed_by", "message_id", "module_slug", "mission_json",
+})
+
+
+_REWARD_EC_RE = re.compile(r"(\d[\d,]*)\s*EC\b")
+
+
+def _reward_ec_for(mission: dict) -> int:
+    """The EC part of a mission's reward, for the missions.reward_ec column.
+
+    reward_ec is excluded from the blob as a real column, but was never written to
+    the column either, so every mission since April 2026 stored 0 and the
+    dashboard showed no EC reward. Takes mission["reward_ec"] when set, else the
+    first "<n> EC" in the reward text ("250 EC + 40 Kharma" -> 250).
+    """
+    try:
+        value = int(mission.get("reward_ec") or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value > 0:
+        return value
+    m = _REWARD_EC_RE.search(str(mission.get("reward") or ""))
+    return int(m.group(1).replace(",", "")) if m else 0
 
 
 def _save_missions(missions: List[dict]) -> None:
@@ -297,11 +453,17 @@ def _save_missions(missions: List[dict]) -> None:
 def _save_mission(mission: dict) -> None:
     """Save a single mission to database."""
     try:
+        _bake_assassination_target(mission)  # idempotent: bakes the target once
+        _bake_strange_occurrence_subject(mission)  # idempotent: ties an illegal return + hints
         mission_id = mission.get("id")
         title = mission.get("title", "Unknown Contract")
         faction = mission.get("faction", "")
         tier = mission.get("tier", "standard")
         message_id = mission.get("message_id")
+        try:
+            difficulty = int(mission.get("difficulty") or _parse_difficulty(str(mission)))
+        except (TypeError, ValueError):
+            difficulty = 5
 
         # Determine status from legacy flags
         if mission.get("completed"):
@@ -309,14 +471,25 @@ def _save_mission(mission: dict) -> None:
         elif mission.get("failed"):
             status = "failed"
         elif mission.get("resolved"):
-            status = "completed"
-        elif mission.get("claimed") or mission.get("npc_claimed"):
+            # Claimed then resolved without explicit result = failure (withdrew)
+            # Never claimed = expired (rescinded, timed out, board sweep)
+            if mission.get("claimed") or mission.get("npc_claimed") or mission.get("pc_sim_claimed"):
+                status = "failed"
+            else:
+                status = "expired"
+        elif mission.get("claimed") or mission.get("npc_claimed") or mission.get("pc_sim_claimed"):
             status = "claimed"
         else:
             status = "active"
 
-        # Prepare mission_json (full mission data)
-        mission_json = json.dumps(mission, ensure_ascii=False, default=str)
+        # Prepare mission_json — schemaless content ONLY. Every key in
+        # _MISSION_BLOB_EXCLUDE is a real column set in this same statement, so
+        # writing it here too creates a second copy that drifts. `expires_at`
+        # proved it: 739 of 1087 rows disagreed with their column.
+        mission_json = json.dumps(
+            {k: v for k, v in mission.items() if k not in _MISSION_BLOB_EXCLUDE},
+            ensure_ascii=False, default=str,
+        )
 
         # Parse dates for DB columns
         posted_at = None
@@ -332,18 +505,19 @@ def _save_mission(mission: dict) -> None:
             except Exception:
                 expires_at = None
 
-        claimed_by = mission.get("player_claimer", "") or ""
+        claimed_by = mission.get("player_claimer", "") or mission.get("claim_party", "") or ""
+        reward_ec = _reward_ec_for(mission)
 
         if mission_id:
             # Check if exists
             existing = raw_query("SELECT id FROM missions WHERE id = %s", (mission_id,))
             if existing:
                 raw_execute(
-                    "UPDATE missions SET title = %s, faction = %s, tier = %s, status = %s, "
-                    "claimed_by = %s, message_id = %s, mission_json = %s, "
-                    "posted_at = %s, expires_at = %s WHERE id = %s",
-                    (title, faction, tier, status, claimed_by or None,
-                     message_id, mission_json, posted_at, expires_at, mission_id)
+                    "UPDATE missions SET title = %s, faction = %s, tier = %s, difficulty = %s, "
+                    "status = %s, claimed_by = %s, message_id = %s, mission_json = %s, "
+                    "posted_at = %s, expires_at = %s, reward_ec = %s WHERE id = %s",
+                    (title, faction, tier, difficulty, status, claimed_by or None,
+                     message_id, mission_json, posted_at, expires_at, reward_ec, mission_id)
                 )
                 return
 
@@ -352,9 +526,11 @@ def _save_mission(mission: dict) -> None:
             "title":        title,
             "faction":      faction,
             "tier":         tier,
+            "difficulty":   difficulty,
             "status":       status,
             "claimed_by":   claimed_by or None,
             "message_id":   message_id,
+            "reward_ec":    reward_ec,
             "mission_json": mission_json,
             "posted_at":    posted_at,
             "expires_at":   expires_at,
@@ -362,6 +538,113 @@ def _save_mission(mission: dict) -> None:
         mission["id"] = new_id
     except Exception as e:
         logger.error(f"Mission save error for {mission.get('title', '?')}: {e}")
+
+
+_TARGET_FIRST = ["Veran", "Sela", "Doran", "Mira", "Kasimir", "Tovin", "Yara", "Bren", "Lysa", "Orrin", "Hessa", "Cael", "Nira", "Varro", "Sable", "Dax", "Ophira", "Renn"]
+_TARGET_LAST  = ["Solt", "Vance", "Mercer", "Dray", "Holt", "Kell", "Ashforth", "Vexley", "Crane", "Dunmore", "Falk", "Reye", "Thorne", "Galt", "Wickham", "Marlo", "Quist"]
+
+
+def _random_target_name() -> str:
+    return f"{random.choice(_TARGET_FIRST)} {random.choice(_TARGET_LAST)}"
+
+
+def _bake_assassination_target(mission: dict) -> None:
+    """Bake an opposed NPC target into an assassination mission at generation time.
+    Prefers a real NPC from the targeted faction (which lets a successful hit injure
+    them via the lifecycle); otherwise invents a name. If the target is a faction
+    LEADER, difficulty jumps to 10 and NPC parties succeed only ~1% of the time."""
+    mtype = str(mission.get("type") or mission.get("mission_type") or "").lower()
+    if not any(k in mtype for k in ("assassin", "eliminate", "wet work", "contract kill")):
+        return
+    if mission.get("target_npc_name"):
+        return  # already baked
+    npc = None
+    try:
+        opp = mission.get("opposing_faction") or ""
+        if opp:
+            rows = raw_query(
+                "SELECT name FROM npcs WHERE status IN ('alive','injured') AND faction LIKE %s ORDER BY RAND() LIMIT 1",
+                (f"%{opp}%",),
+            )
+            npc = rows[0] if rows else None
+        if not npc:
+            rows = raw_query("SELECT name FROM npcs WHERE status IN ('alive','injured') ORDER BY RAND() LIMIT 1")
+            npc = rows[0] if rows else None
+    except Exception as e:
+        logger.debug(f"assassination target lookup skipped: {e}")
+        npc = None
+
+    if npc and npc.get("name"):
+        name = npc["name"]
+        mission["target_npc_name"] = name
+        mission["target_is_real"] = True
+        is_leader = False
+        try:
+            from src.npc_lifecycle import is_faction_leader
+            is_leader = bool(is_faction_leader(name))
+        except Exception:
+            is_leader = False
+        mission["target_is_leader"] = is_leader
+        if is_leader:
+            mission["difficulty"] = 10
+            mission["tier"] = mission.get("tier") or "high-stakes"
+            logger.info(f"🎯 Assassination target is faction LEADER {name!r} -- difficulty 10, NPC success ~1%")
+    else:
+        mission["target_npc_name"] = _random_target_name()
+        mission["target_is_real"] = False
+        mission["target_is_leader"] = False
+
+
+def _bake_strange_occurrence_subject(mission: dict) -> None:
+    """Tie a Strange Occurrence to a real NPC who has returned ILLEGALLY from the
+    graveyard (status undead/doppelganger). The party must work out who it is, so
+    the card only HINTS (faction, bearing, look) -- the name is a DM secret stored
+    in mission_json. On completion (PC or NPC party) the resolve hook lays them back
+    to rest. No status change here; these NPCs are already 'out'."""
+    if not _is_strange_occurrence_mission(mission):
+        return
+    if mission.get("returned_npc_name"):
+        return  # already baked
+    try:
+        rows = raw_query(
+            "SELECT name, faction, role, species, status, deceased_at, data_json "
+            "FROM npcs WHERE status IN ('undead','doppelganger') ORDER BY RAND() LIMIT 1"
+        )
+    except Exception as e:
+        logger.debug(f"strange occurrence subject lookup skipped: {e}")
+        rows = []
+    if not rows:
+        return  # no illegal return available -> leave as a generic occurrence
+    r = rows[0]
+    name = r.get("name")
+    status = (r.get("status") or "undead").strip()
+    mission["returned_npc_name"] = name        # DM secret -> resolve hook
+    mission["returned_npc_status"] = status
+    # Build clues that point at them WITHOUT naming them.
+    faction = (r.get("faction") or "").strip()
+    role = (r.get("role") or "").strip()
+    look = ""
+    dj = r.get("data_json")
+    if isinstance(dj, str):
+        try:
+            dj = json.loads(dj)
+        except Exception:
+            dj = {}
+    if isinstance(dj, dict):
+        look = str(dj.get("appearance") or "").split(".")[0].strip()
+    hints = []
+    if look:
+        hints.append(look + ".")
+    if role:
+        hints.append(f"They carry themselves like {role}.")
+    if faction:
+        hints.append(f"Faded {faction} colors still cling to them.")
+    if status == "doppelganger":
+        hints.append("Those who knew them swear the face is almost -- but not quite -- right.")
+    else:
+        hints.append("Parish records are adamant: this one was buried already.")
+    mission["returned_npc_hints"] = hints
+    mission["body"] = (mission.get("body") or "").rstrip() + "\n\n**Strange signs (who walks again?):** " + " ".join(hints)
 
 
 def _add_mission(mission: dict) -> None:
@@ -376,6 +659,19 @@ def _count_active_normal() -> int:
     NPC and player claimed missions are off the board visually — don't let them
     eat into the cap and starve new postings.
     """
+    try:
+        rows = raw_query(
+            """
+            SELECT COUNT(*) AS n
+            FROM missions
+            WHERE status='active'
+              AND JSON_EXTRACT(mission_json, '$.personal_for') IS NULL
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(mission_json, '$.is_hostile')), 'false') <> 'true'
+            """
+        ) or []
+        return int(rows[0].get("n") or 0) if rows else 0
+    except Exception:
+        pass
     return sum(
         1 for m in _load_missions()
         if not m.get("resolved")
@@ -387,6 +683,19 @@ def _count_active_normal() -> int:
 
 def _count_active_personal(character_name: str) -> int:
     """Count unresolved personal missions for a specific character."""
+    try:
+        rows = raw_query(
+            """
+            SELECT COUNT(*) AS n
+            FROM missions
+            WHERE status='active'
+              AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(mission_json, '$.personal_for'))) = LOWER(%s)
+            """,
+            (character_name,),
+        ) or []
+        return int(rows[0].get("n") or 0) if rows else 0
+    except Exception:
+        pass
     return sum(
         1 for m in _load_missions()
         if not m.get("resolved")
@@ -398,7 +707,12 @@ def _update_mission(message_id: int, updates: dict) -> None:
     """Update a mission by its Discord message_id."""
     try:
         # Find the mission by message_id
-        rows = raw_query("SELECT id, mission_json FROM missions WHERE message_id = %s", (message_id,))
+        # SELECT * is required, not a nicety: this reads the row, mutates it,
+        # and hands the result to _save_mission(), which writes the real columns
+        # from that same dict. Loading only mission_json would feed back a dict
+        # with no title/tier/faction/difficulty -- and now that the blob no
+        # longer mirrors them, that would blank those columns on every update.
+        rows = raw_query("SELECT * FROM missions WHERE message_id = %s", (message_id,))
         if not rows:
             return
 
@@ -407,6 +721,11 @@ def _update_mission(message_id: int, updates: dict) -> None:
         mission_data = row.get("mission_json", {})
         if isinstance(mission_data, str):
             mission_data = json.loads(mission_data) if mission_data else {}
+        if not isinstance(mission_data, dict):
+            mission_data = {}
+        # Columns win over the blob, then updates are applied on top.
+        mission_data.update({k: v for k, v in row.items()
+                             if k != "mission_json" and v is not None})
 
         # Apply updates
         mission_data.update(updates)
@@ -419,13 +738,44 @@ def _update_mission(message_id: int, updates: dict) -> None:
         logger.error(f"Mission update error for message_id {message_id}: {e}")
 
 
+def _claim_mission_atomically(mission_id: int, claimer: str) -> bool:
+    """DB claim lock. Only one claimant should win active -> claimed."""
+    if not mission_id:
+        return False
+    try:
+        affected = raw_execute(
+            "UPDATE missions SET status='claimed', claimed_by=%s "
+            "WHERE id=%s AND status='active'",
+            (claimer, int(mission_id)),
+        )
+        return bool(affected)
+    except Exception as e:
+        logger.warning(f"Mission atomic claim failed for {mission_id}: {e}")
+        return False
+
+
+def _queue_module_generation(mission: dict, claimer: str) -> int:
+    """Persist module generation work for the bot worker instead of spawning ad hoc tasks."""
+    try:
+        from src.db_api import enqueue_module_generation_job
+        return enqueue_module_generation_job(int(mission.get("id") or 0), claimer)
+    except Exception as e:
+        logger.warning(f"Could not enqueue module generation for {mission.get('title', '?')}: {e}")
+        return 0
+
+
 # ---------------------------------------------------------------------------
 # Expiry helpers
 # ---------------------------------------------------------------------------
 
-def _expiry_for_tier(tier: str) -> datetime:
-    tier_key = tier.lower().strip()
-    lo, hi = TIER_EXPIRY.get(tier_key, DEFAULT_EXPIRY)
+def _expiry_for_tier(tier_or_difficulty) -> datetime:
+    """Return expiry datetime. Accepts numeric difficulty (1-10) or legacy tier string."""
+    try:
+        d = int(tier_or_difficulty)
+        lo, hi = DIFFICULTY_EXPIRY.get(max(1, min(10, d)), DEFAULT_EXPIRY)
+    except (TypeError, ValueError):
+        tier_key = str(tier_or_difficulty).lower().strip()
+        lo, hi = TIER_EXPIRY.get(tier_key, DEFAULT_EXPIRY)
     days = random.randint(lo, hi)
     return datetime.utcnow() + timedelta(days=days)
 
@@ -447,20 +797,111 @@ def _parse_tier(text: str) -> str:
     return "standard"
 
 
-def _difficulty_circle(tier: str) -> str:
-    """Return a colored circle emoji indicating mission difficulty."""
-    t = tier.lower().strip()
-    if t in ("local", "patrol"):
-        return "🟢"   # easy
-    if t in ("escort", "standard", "investigation", "social", "bounty"):
-        return "🟡"   # medium
-    if t in ("rift", "dungeon", "dungeon-delve", "major", "combat", "heist"):
-        return "🟠"   # hard
-    if t in ("inter-guild", "high-stakes"):
-        return "🔴"   # very hard
-    if t in ("epic", "divine", "tower"):
-        return "🟣"   # legendary
-    return "⚪"        # unknown
+_DIFF_SHORT: dict = {
+    1: "Trivial", 2: "Easy", 3: "Moderate", 4: "Standard", 5: "Hard",
+    6: "Dangerous", 7: "Deadly", 8: "Extreme", 9: "Legendary", 10: "Mythic",
+}
+
+
+def _diff_word(mission: dict) -> str:
+    """Return a short human-readable difficulty label for Discord embeds."""
+    try:
+        return _DIFF_SHORT.get(max(1, min(10, int(mission.get("difficulty", 0)))), "")
+    except (TypeError, ValueError):
+        pass
+    return str(mission.get("tier", "standard")).title()
+
+
+# Kharma caps indexed by numeric difficulty 1-10
+_DIFF_KHARMA_CAPS = {
+    1: 0, 2: 0,          # Trivial/Easy — no Kharma
+    3: 40, 4: 40,        # Moderate/Standard — optional small
+    5: 55, 6: 55,        # Challenging/Hard
+    7: 110, 8: 110,      # Severe/Deadly
+    9: 285, 10: 285,     # Extreme/Legendary
+}
+
+
+def _clamp_kharma(reward: str, difficulty: int) -> str:
+    """Clamp runaway Kharma in a reward string to the difficulty's cap.
+
+    Where the cap is 0 the Kharma part is dropped, so easy missions read
+    "150 EC" rather than "150 EC + 0 Kharma".
+    """
+    hit = re.search(r"(\d[\d,]*)\s*Kharma", reward, re.IGNORECASE)
+    if not hit:
+        return reward
+    kval = int(hit.group(1).replace(",", ""))
+    cap = _DIFF_KHARMA_CAPS.get(difficulty, 600)
+    if kval <= cap:
+        return reward
+    logger.warning(f"⚠️ Reward clamped: {kval} Kharma → {cap} Kharma (difficulty={difficulty})")
+    if cap == 0:
+        stripped = re.sub(r"\s*(?:\+|&|,|\band\b)?\s*\d[\d,]*\s*Kharma\b", "", reward, flags=re.IGNORECASE)
+        stripped = stripped.strip(" +&,")
+        return stripped or "See posting"
+    return re.sub(r"\d[\d,]*\s*Kharma", f"{cap} Kharma", reward, flags=re.IGNORECASE)
+
+
+def _parse_difficulty(text: str) -> int:
+    """Extract numeric difficulty (1-10) from LLM-generated mission text.
+
+    Looks for 'Difficulty: 7' or 'Diff: 3' in the header line.
+    Falls back to mapping legacy tier strings to the numeric scale.
+    Returns 5 (Challenging/baseline) if nothing is found.
+    """
+    # Primary: explicit numeric field
+    m = re.search(r"[Dd]iff(?:iculty)?:\s*(\d{1,2})", text)
+    if m:
+        return max(1, min(10, int(m.group(1))))
+
+    # Fallback: map legacy tier string to numeric
+    _TIER_TO_DIFF = {
+        "trivial": 1, "tutorial": 1,
+        "easy": 2,
+        "local": 2, "patrol": 2,
+        "moderate": 3,
+        "standard": 4, "escort": 4, "investigation": 4, "social": 4, "bounty": 4, "courier": 4, "negotiation": 4,
+        "challenging": 5,
+        "hard": 6, "rift": 6, "dungeon": 6, "dungeon-delve": 6, "major": 6, "combat": 6, "heist": 6, "seasoned": 6,
+        "severe": 7, "inter-guild": 7, "elite": 7,
+        "deadly": 8, "high-stakes": 8,
+        "extreme": 9, "legend": 9, "epic": 9,
+        "legendary": 10, "divine": 10, "tower": 10,
+    }
+    tier_str = _parse_tier(text)
+    return _TIER_TO_DIFF.get(tier_str, 5)
+
+
+def _difficulty_circle(difficulty) -> str:
+    """Return a colored circle + label for numeric difficulty 1–10.
+
+    Difficulty 5 is baseline (party CR +4). Each step below subtracts 1 CR,
+    each step above adds 1 CR. Display uses descriptive words, not numbers.
+
+      1  🟢 Trivial      6  🟠 Hard
+      2  🟢 Easy         7  🔴 Severe
+      3  🟡 Moderate     8  🔴 Deadly
+      4  🟡 Standard     9  🟣 Extreme
+      5  🟠 Challenging  10 🟣 Legendary
+    """
+    _MAP = {
+        1:  "🟢 Trivial",
+        2:  "🟢 Easy",
+        3:  "🟡 Moderate",
+        4:  "🟡 Standard",
+        5:  "🟠 Challenging",
+        6:  "🟠 Hard",
+        7:  "🔴 Severe",
+        8:  "🔴 Deadly",
+        9:  "🟣 Extreme",
+        10: "🟣 Legendary",
+    }
+    try:
+        d = int(difficulty)
+        return _MAP.get(max(1, min(10, d)), "⚪ Unknown")
+    except (TypeError, ValueError):
+        return "⚪ Unknown"
 
 
 def _format_mission_type(tier: str) -> str:
@@ -503,17 +944,18 @@ def _build_mission_embed(
     title       = mission.get("title", "Unknown Mission")
     faction     = mission.get("faction", "")
     mtype       = mission.get("type") or _format_mission_type(mission.get("tier", "standard"))
-    tier        = mission.get("tier", "standard").title()
     reward      = mission.get("reward", "See posting")
     opposing    = mission.get("opposing_faction", "")
     contact     = mission.get("contact", "")
     story_text  = mission.get("public_text", "") or mission.get("story_text", "") or mission.get("body", "")
-    _circle     = _difficulty_circle(mission.get("tier", "standard"))
+    _diff_num   = mission.get("difficulty") or mission.get("diff") or 5
+    _circle     = _difficulty_circle(_diff_num)
+    # Display the descriptive word without the circle (circle is already in footer)
+    _diff_label = _circle.split(" ", 1)[1] if " " in _circle else _circle
 
     # Clean story text of any residual markdown asterisks/pipes
     story_clean = re.sub(r'\*+', '', story_text).strip()
     story_clean = _public_story_from_text(story_clean)
-    # Keep board posts compact; module-only notes stay in mission["body"].
     if len(story_clean) > 700:
         story_clean = story_clean[:697].rsplit(" ", 1)[0] + "..."
 
@@ -524,10 +966,10 @@ def _build_mission_embed(
     )
     embed.set_author(name=faction)
 
-    # Inline metadata fields — TTS reads these as "Type: Recovery. Tier: Standard. Reward: 200 EC."
-    embed.add_field(name="Type",   value=mtype,  inline=True)
-    embed.add_field(name="Tier",   value=tier,   inline=True)
-    embed.add_field(name="Reward", value=reward, inline=True)
+    # Inline metadata: Type | Difficulty | Reward
+    embed.add_field(name="Type",       value=mtype,        inline=True)
+    embed.add_field(name="Difficulty", value=_diff_label,  inline=True)
+    embed.add_field(name="Reward",     value=reward,       inline=True)
 
     if contact:
         embed.add_field(name="Contact", value=contact, inline=False)
@@ -606,13 +1048,13 @@ _PIPELINE_MISSION_TYPE_WEIGHTS = {
     "First Contact": 12,
     "Strange Occurrences": 12,
     "Recovery": 12,
+    "Battle": 12,
+    "Assassination": 12,
 }
 
 _UNBUILT_LOW_WEIGHT_TYPES = {
-    "Battle": 1,
     "Theft": 1,
     "Delivery": 1,
-    "Assassination": 1,
     "Political": 1,
 }
 
@@ -735,7 +1177,7 @@ _MISSION_TYPE_TEMPLATES = [
      "combat_posture": "RISKY",
      "combat_rep_cost": "Word got out the job was loud. Next score comes with a lower cut — the fence doesn't trust you with delicate work anymore. The mark's faction now knows what you look like."},
     {"slug": "heist", "display_name": "Heist",
-     "who": "A shady sponsor — Obsidian Lotus, Iron Fang Consortium, Glass Sigil, Argent Blades, Serpent Choir, or Brother Thane's Cult — with a score that needs deniable hands",
+     "who": "A shady sponsor — Obsidian Lotus, Iron Fang Consortium, Iron Fang Syndicate, Glass Sigil, Argent Blades, Serpent Choir, or Brother Thane's Cult — with a score that needs deniable hands",
      "what": "Acquire, swap, plant, copy, recover, or destroy a valuable target through planning, security bypass, controlled chaos, and escape",
      "when_hint": "A public event, guard rhythm, transfer, train schedule, auction, gallery opening, or vault window gives the crew a chance",
      "why": "The score cannot be bought cleanly and the sponsor cannot be seen reaching for it",
@@ -1259,7 +1701,7 @@ def _build_npc_context() -> str:
     try:
         # Seed slots: 1 Wizards Tower, 1 Brother Thane's Cult, 6 random from the rest
         seeded = raw_query(
-            "SELECT name, faction, role, location, status, data_json FROM npcs "
+            "SELECT name, faction, role, location, status, motivation FROM npcs "
             "WHERE status NOT IN ('dead', 'missing', 'removed') "
             "AND faction IN ('Wizards Tower', \"Brother Thane's Cult\") "
             "ORDER BY RAND() LIMIT 2"
@@ -1267,7 +1709,7 @@ def _build_npc_context() -> str:
         seeded_names = tuple(r["name"] for r in seeded) or ("__none__",)
         placeholders = ",".join(["%s"] * len(seeded_names))
         rest = raw_query(
-            f"SELECT name, faction, role, location, status, data_json FROM npcs "
+            f"SELECT name, faction, role, location, status, motivation FROM npcs "
             f"WHERE status NOT IN ('dead', 'missing', 'removed') "
             f"AND name NOT IN ({placeholders}) "
             f"ORDER BY RAND() LIMIT 6",
@@ -1278,18 +1720,11 @@ def _build_npc_context() -> str:
             return ""
         lines = ["ACTIVE NPCS — pick ONE as contact or antagonist. Give them the role description below as their voice:"]
         for r in rows:
-            dj = {}
-            if r.get("data_json"):
-                try:
-                    dj = json.loads(r["data_json"]) if isinstance(r["data_json"], str) else r["data_json"]
-                except Exception:
-                    dj = {}
-            name    = r["name"]
-            faction = r.get("faction") or dj.get("faction", "Independent")
-            # Role: prefer data_json (often richer), fall back to top-level column
-            role_raw = (dj.get("role") or r.get("role") or "")[:200]
-            location = (r.get("location") or dj.get("location") or "")[:120]
-            motivation = (dj.get("motivation") or "")[:100]
+            name       = r["name"]
+            faction    = r.get("faction") or "Independent"
+            role_raw   = (r.get("role") or "")[:200]
+            location   = (r.get("location") or "")[:120]
+            motivation = (r.get("motivation") or "")[:100]
 
             # Extract hidden allegiance hints from role text ("secretly X")
             import re as _re
@@ -1380,6 +1815,7 @@ def _load_area_context_block() -> str:
 
 _ROTATION_FACTIONS = [
     "Iron Fang Consortium",
+    "Iron Fang Syndicate",
     "Argent Blades",
     "Wardens of Ash",
     "Serpent Choir",
@@ -1393,17 +1829,29 @@ _ROTATION_FACTIONS = [
 ]
 
 
+def _normalise_rotation_faction(faction: str) -> str:
+    """Normalize generated faction labels so rotation counts stay honest."""
+    clean = re.sub(r"^[\[\(]\s*|\s*[\]\)]$", "", (faction or "").strip())
+    aliases = {
+        "Tower Authority": "Tower Authority / FTA",
+        "FTA": "Tower Authority / FTA",
+        "Tower Authority/FTA": "Tower Authority / FTA",
+        "Ashen Scrolls": "Guild of Ashen Scrolls",
+    }
+    return aliases.get(clean, clean)
+
+
 def _pick_rotation_faction(recent_missions: List[dict]) -> str:
     """
     Pick which faction should post the next autonomous mission.
 
-    Counts faction appearances in the last 30 missions, excludes the two most
+    Counts faction appearances in the last 80 missions, excludes the two most
     recent posters, then picks randomly from the bottom third by count.
     This guarantees rotation without being perfectly round-robin.
     """
     recent_factions = []
-    for m in recent_missions[-30:]:
-        f = (m.get("faction") or "").strip()
+    for m in recent_missions[-80:]:
+        f = _normalise_rotation_faction(m.get("faction") or "")
         if f in _ROTATION_FACTIONS:
             recent_factions.append(f)
 
@@ -1423,35 +1871,204 @@ def _pick_rotation_faction(recent_missions: List[dict]) -> str:
     return random.choice(candidates[:bottom_n])[0]
 
 
-def _build_mission_prompt(recent_missions: List[dict]) -> str:
+def _dt_from_iso(value: object) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except Exception:
+        return None
+
+
+def _active_public_health_arcs() -> List[dict]:
+    raw = get_global_state(PUBLIC_HEALTH_ARC_STATE_KEY)
+    if isinstance(raw, dict):
+        arcs = raw.get("arcs", [])
+    elif isinstance(raw, list):
+        arcs = raw
+    else:
+        arcs = []
+
+    now = datetime.utcnow()
+    active = []
+    for arc in arcs:
+        if not isinstance(arc, dict):
+            continue
+        expires = _dt_from_iso(arc.get("expires_at"))
+        if not expires or expires >= now:
+            active.append(arc)
+    return active
+
+
+def _public_health_mission_context() -> tuple[str, Optional[dict], bool]:
+    arcs = _active_public_health_arcs()
+    if not arcs:
+        return "", None, False
+
+    arc = random.choice(arcs[:3])
+    urgent = random.random() < 0.45
+    districts = ", ".join(arc.get("affected_districts") or ["the lower city"])
+    populace = ", ".join((arc.get("affected_populace") or ["sick families", "clinic volunteers"])[:4])
+    care_factions = ", ".join((arc.get("care_factions") or PUBLIC_HEALTH_MISSION_FACTIONS)[:5])
+    pressures = "; ".join((arc.get("mission_pressure") or [])[:5])
+    mode = "STRONG MISSION PRESSURE" if urgent else "BACKGROUND MISSION PRESSURE"
+
+    block = f"""
+ONGOING PUBLIC-HEALTH ARC ({mode}):
+- Crisis: {arc.get('name', 'public-health outbreak')} in {districts}.
+- Affected clients: {populace}; postings may come from ordinary residents, exhausted clinics, families, or care factions.
+- Care factions: {care_factions}.
+- Useful mission frames: {pressures or 'sample recovery, clinic defense, quarantine escort, supply runs, investigation of failed cures'}.
+- Magic-resistant rule: ordinary curatives and healing magic are unreliable here. Do not resolve the crisis with a simple spell.
+"""
+    if urgent:
+        block += (
+            "For this generation, strongly consider making the contract a response to this outbreak. "
+            "It can still use the selected mission type, but the client pressure should come from the affected populace or a faction that cares. "
+            "If a formal faction is required, have that faction file the posting on behalf of residents, clinics, or caretakers.\n"
+        )
+
+    raw_phs = get_global_state(PUBLIC_HEALTH_ARC_STATE_KEY)
+    false_cures = raw_phs.get("false_cures", []) if isinstance(raw_phs, dict) else []
+    if false_cures:
+        fc = false_cures[0]
+        block += (
+            f"- Snake-oil cure in play (PLOT LEAD): {fc.get('name', 'a fake cure')} is being sold as a cure but is a fraud "
+            f"({fc.get('truth', 'it does not work')}). Do NOT treat it as a real remedy. "
+            f"Strong contract hook: {fc.get('lead', 'expose the people profiting from the fake cure.')}\n"
+        )
+
+    return block, arc, urgent
+
+def _board_anchors_block() -> str:
+    """Real specific places + items so board missions are built around actual
+    Undercity venues and real loot, not invented filler ('the Plow', 'the Hound',
+    'Feathers', 'the Axe'). NPCs and factions are already supplied by
+    _build_npc_context / rep_summary_block, so this adds only the missing anchors."""
+    lines: List[str] = []
+    try:
+        places = raw_query("SELECT name, district FROM gazetteer_places ORDER BY RAND() LIMIT 6") or []
+        if places:
+            lines.append(
+                "REAL NAMED PLACES (set the mission at a specific one -- exact names): "
+                + "; ".join(f"{p['name']} ({p['district']})" for p in places)
+            )
+    except Exception as e:
+        logger.debug(f"board anchor places skipped: {e}")
+    try:
+        items = raw_query("SELECT name FROM epic_gear_pool WHERE enabled = 1 ORDER BY RAND() LIMIT 5") or []
+        if items:
+            lines.append(
+                "REAL ITEMS (if the job centers on an object, use a real one): "
+                + ", ".join(i["name"] for i in items)
+            )
+    except Exception as e:
+        logger.debug(f"board anchor items skipped: {e}")
+    if not lines:
+        return ""
+    return "\nREAL CAMPAIGN ANCHORS -- build the mission from these, not invented filler:\n" + "\n".join(lines)
+
+
+def _recent_outcomes_block() -> str:
+    """The world remembers: fresh mission outcomes with loose threads, so new
+    board contracts can pick up what the last crew left dangling (butterfly
+    effect -- outcomes are an INPUT to generation, not just an archive)."""
+    try:
+        rows = raw_query(
+            "SELECT mission_title, faction, opposing_faction, result, loose_threads, notable_moments "
+            "FROM mission_outcomes ORDER BY id DESC LIMIT 8") or []
+    except Exception as e:
+        logger.debug(f"recent outcomes block skipped: {e}")
+        return ""
+    lines: List[str] = []
+    for r in rows:
+        title = (r.get("mission_title") or "").strip()
+        detail = (r.get("loose_threads") or "").strip() or (r.get("notable_moments") or "").strip()
+        if not title or not detail:
+            continue
+        seg = f"- '{title}' ({(r.get('result') or 'resolved').strip()}; {(r.get('faction') or '').strip()}"
+        opp = (r.get("opposing_faction") or "").strip()
+        if opp and opp.lower() not in ("none", "n/a", "unknown", "null", "tbd"):
+            seg += f" vs {opp}"
+        seg += f"): {detail[:220]}"
+        lines.append(seg)
+        if len(lines) >= 5:
+            break
+    if not lines:
+        return ""
+    return (
+        "\nRECENT MISSION OUTCOMES (the world remembers -- you MAY, not must, build this new "
+        "contract on one of these loose threads or aftermaths; if you do, reference it concretely):\n"
+        + "\n".join(lines)
+    )
+
+
+def _build_mission_prompt(recent_missions: List[dict]) -> tuple[str, str]:
     from src.faction_reputation import rep_summary_block, is_hostile
     # Prefer completed standalone pipelines. Unbuilt/generated types are rare.
     all_types = _weighted_mission_types()
     mission_type = random.choice(all_types)
+    public_health_block, _public_health_arc, public_health_urgent = _public_health_mission_context()
+    if public_health_urgent:
+        mission_type = random.choice(PUBLIC_HEALTH_MISSION_TYPES)
 
     # Rotation — pick the faction explicitly so the LLM can't default to Serpent Choir
     rotation_faction = _pick_rotation_faction(recent_missions)
+    if public_health_urgent:
+        rotation_faction = random.choice(PUBLIC_HEALTH_MISSION_FACTIONS)
+
+    # Iron Fang civil war -- periodically force a mission across the schism so the
+    # Serrik Dhal (Consortium) vs Sera Voss (Syndicate) war keeps surfacing on the board.
+    iron_fang_war_block = ""
+    if not public_health_urgent:
+        try:
+            from src.db_api import get_global_state as _ggs
+            _war = _ggs("iron_fang_civil_war") or {}
+            if _war.get("active") and random.random() < 0.25:
+                _sides = ["Iron Fang Consortium", "Iron Fang Syndicate"]
+                random.shuffle(_sides)
+                rotation_faction, _war_target = _sides[0], _sides[1]
+                mission_type = random.choice(
+                    ["Sabotage", "Assault", "Heist", "Ambush", "Investigation", "Assassination"])
+                iron_fang_war_block = (
+                    "\n=== IRON FANG CIVIL WAR (ACTIVE) ===\n"
+                    f"The Iron Fang has split and is at open war. {rotation_faction} is moving AGAINST "
+                    f"{_war_target}. This mission MUST be sponsored by {rotation_faction} and work directly "
+                    f"against {_war_target} -- set 'Opposes: {_war_target}'.\n"
+                    "Iron Fang Consortium = Serrik Dhal's orthodox old guard (relics + infrastructure; "
+                    "morally grey but builds; amenable to adventurers).\n"
+                    "Iron Fang Syndicate = Sera Voss's wing (protection rackets, loan-sharking, "
+                    "TowerBay stock and auction manipulation)."
+                )
+        except Exception:
+            pass
 
     recent_block = ""
     if recent_missions:
         summaries = [m.get("title", "unknown") + " — " + m.get("faction", "") for m in recent_missions[-5:]]
         recent_block = "\nRECENT MISSIONS POSTED (avoid repeating these):\n" + "\n".join(summaries)
 
+    outcomes_block = _recent_outcomes_block()
     rep_block = "\n" + rep_summary_block()
     npc_block = "\n" + _build_npc_context()
     template_block = _build_template_block(mission_type)
     area_block = _load_area_context_block()
+    anchors_block = _board_anchors_block()
 
     # Strange Occurrences: inject a doppelganger/undead NPC from the DB
     strange_block = ""
     if mission_type == "Strange Occurrences":
         strange_block = _load_strange_npc()
 
-    return f"""{_LORE}
+    prompt = f"""{_LORE}
 {rep_block}
 {npc_block}
 {area_block}
+{anchors_block}
+{public_health_block}
+{iron_fang_war_block}
 {recent_block}
+{outcomes_block}
 {strange_block}
 
 ---
@@ -1460,12 +2077,12 @@ You are the Undercity mission board. Generate ONE new mission contract posting.
 SPONSORING FACTION FOR THIS MISSION: {rotation_faction}
 This mission MUST be posted by {rotation_faction}. Use a named NPC from that faction as the contact.
 Do not substitute a different faction — the board is balancing its posting rotation.
-Exception: if the mission type is Heist, the true sponsor may be obscured but {rotation_faction} is still the posting entity.
+Even for covert work such as Heist, Infiltration, Sabotage, or Espionage, the public posting entity MUST remain {rotation_faction}.
 
 REQUIRED FORMAT — output exactly this structure, nothing else:
 
-**[FACTION NAME] — MISSION TITLE**
-*Type: {mission_type} | Tier: [difficulty] | Expires: TBD | Reward: [X EC + any extras]*
+**FACTION NAME — MISSION TITLE**
+*Type: {mission_type} | Difficulty: [1-10] | Expires: TBD | Reward: [X EC + any extras]*
 *Opposes: [faction name if this mission works AGAINST another faction, or "None"]*
 
 CRITICAL: Type must be ONE SHORT LABEL — e.g. "Recovery", "Dungeon Delve", "Investigation", "Escort".
@@ -1484,13 +2101,14 @@ GM Notes: [2-4 short private notes for the module builder only:
 
 *Contact: [named NPC from the list above], [their specific location]*
 
-═══ TITLE RULES (mandatory) ═══
+=== TITLE RULES (mandatory) ===
 - Maximum 5 words. Must name the specific THING at stake: a person, object, place, action.
 - GOOD: "Dust Market Strangler", "Warden's Forge Missing Three", "Bones in the Clockwork Spire"
 - BANNED endings: Reckoning, Unraveling, Corruption, Awakening, Legacy, Revelation, Convergence, Resonance, Shadows, Darkness — too abstract
 - Never "The" + abstract noun
+- NO INVENTED FILLER OBJECTS: never build the title or mission around made-up props like "The Plow", "The Hound", "Feathers", "The Axe", "The Crown". Name the REAL NPC, faction, named place, or item from the lists above.
 
-═══ PROSE RULES (mandatory) ═══
+=== PROSE RULES (mandatory) ===
 Write like a noir dispatch from inside the city. Every word earns its place.
 - Name SPECIFIC streets, rooms, people, objects. Never "a warehouse" or "some guards."
 - SENSORY BEAT IS MANDATORY in GM Notes, not in the Public Post. Examples:
@@ -1500,19 +2118,21 @@ Write like a noir dispatch from inside the city. Every word earns its place.
     BAD: "The ominous shadows of the ancient tunnels..." (no tunnels exist — this is a CITY)
     BAD: "A dark presence fills the air..." (banned — this is not fantasy flavour text)
 - CONTACT notes can include personality in GM Notes, but the Contact field should stay public and practical.
-    GOOD: "— doesn't make eye contact when she mentions the Forge"
-    GOOD: "— has been asking questions she doesn't want answered"
-    GOOD: "— hasn't slept in four days and it shows"
+    GOOD: -- doesn't make eye contact when she mentions the Forge"
+    GOOD: -- has been asking questions she doesn't want answered"
+    GOOD: -- hasn't slept in four days and it shows"
 
-═══ RULES ═══
+=== RULES ===
 - Mission type is already set to: {mission_type}{template_block}
-- Difficulty label (use exactly one): local, patrol, standard, investigation, rift, dungeon, major, inter-guild, high-stakes, epic, divine, tower
-- If Mission type is Heist, the posting faction must be a shady sponsor such as Obsidian Lotus, Iron Fang Consortium, Glass Sigil, Argent Blades, Serpent Choir, or Brother Thane's Cult.
+- Difficulty: a number 1–10. 1=Trivial, 2=Easy, 3=Moderate, 4=Standard, 5=Challenging, 6=Hard, 7=Severe, 8=Deadly, 9=Extreme, 10=Legendary. Most contracts are 4–6. Rift/dungeon/major = 6–7. Tower-level = 9–10.
+- If Mission type is Heist, make the target, handler, fence, or hidden beneficiary shady if needed; do not change the posting faction away from {rotation_faction}.
 - Rift missions ONLY in the Warrens or Outer Wall — never elsewhere
 - Contact must be one of the listed NPCs — do not invent new faction leaders
+- ANCHOR IN REAL DATA: set the mission at one of the REAL NAMED PLACES above; if it centers on an object, use a REAL ITEM above. Use exact names — do not invent generic venues or props when real ones are provided.
 - Rewards within hard limits. Never over 1200 Kharma.
 - Mission board bulletins must stay brief and surface-level. Detailed mechanics, map plans, puzzle answers, hidden truths, and full module content belong only in generated modules after claim.
 - No preamble. No sign-off. Output the mission post only. Nothing else."""
+    return prompt, rotation_faction
 
 
 # ---------------------------------------------------------------------------
@@ -1585,7 +2205,7 @@ Hostile action type: {hostile_type}
 REQUIRED FORMAT — output exactly this, nothing else:
 
 ⚠️ **[{faction.upper()}] — HOSTILE NOTICE TITLE**
-*Tier: [tier label] | Threat Level: [low/medium/high/critical]*
+*Difficulty: [1-10] | Threat Level: [low/medium/high/critical]*
 
 [2-3 sentences. Specific threat, named NPC issuing it, what the faction intends to do. Menacing but grounded.]
 
@@ -1593,7 +2213,7 @@ REQUIRED FORMAT — output exactly this, nothing else:
 
 RULES:
 - Tone is threatening, not a job offer
-- Use exactly one tier label: local, patrol, standard, investigation, major, high-stakes, epic
+- Use a number 1-10 for difficulty (1=Trivial, 5=Hard, 8=Deadly, 10=Legendary)
 - Invent a named NPC issuing the threat
 - No preamble, no sign-off. Output the hostile notice only.
 - If your response contains anything other than the notice, you have failed."""
@@ -1615,7 +2235,7 @@ async def post_hostile_mission(channel, faction: str) -> None:
     mission["hostile_faction"] = faction
     mission["is_hostile"]      = True
 
-    expires_dt = _expiry_for_tier(mission["tier"])
+    expires_dt = _expiry_for_tier(mission.get("difficulty") or mission.get("tier", "standard"))
     mission["expires_at"] = expires_dt.isoformat()
     days_left = (expires_dt - datetime.utcnow()).days
 
@@ -1919,7 +2539,7 @@ def _extract_story_contact_and_notes(body: str) -> tuple[str, str, str]:
     # Strip the bold title line
     story = re.sub(r'\*\*[^\n]+\*\*\n?', '', story)
     # Strip legacy/plain title lines like "Glass Sigil - Codex in the Bone Market"
-    story = re.sub(r'^\s*[^\n:]{2,80}\s+(?:-|--|—|–)\s+[^\n:]{2,120}\s*\n?', '', story)
+    story = re.sub(r'^\s*[^\n:]{2,80}\s+(?:-|--|""|—)\s+[^\n:]{2,120}\s*\n?', '', story)
     # Clean up remaining markdown asterisks and extra whitespace
     story = re.sub(r'\*+', '', story)
     story = re.sub(r'\n{3,}', '\n\n', story).strip()
@@ -1944,12 +2564,18 @@ def _parse_mission(text: str) -> dict:
                 raw = candidate
                 break
     if raw:
-        header_match = re.match(r"\s*(.*?)\s+(?:-|--|—|–)\s+(.*?)\s*$", raw)
+        header_match = re.match(r'\s*(.*?)\s+(?:-|--|""|—)\s+(.*?)\s*$', raw)
         if header_match:
-            faction = header_match.group(1).strip()
+            faction = re.sub(r"^[\[\(]\s*|\s*[\]\)]$", "", header_match.group(1).strip())
             title = header_match.group(2).strip()
         else:
             title = raw.strip()
+
+    # The generator sometimes emits an em-dash inside a title/faction as two
+    # straight double-quotes (a known artifact); restore it so titles do not
+    # render as 'A "" B'. — keeps this source file ASCII-clean.
+    title = title.replace(' "" ', " — ").replace('""', "—").strip()
+    faction = faction.replace(' "" ', " — ").replace('""', "—").strip()
 
     # Extract mission type and snap to a clean short label
     mission_type = ""
@@ -1958,32 +2584,12 @@ def _parse_mission(text: str) -> dict:
         mission_type = _snap_mission_type(type_match.group(1).strip().rstrip("|").strip())
 
     tier = _parse_tier(text)
+    difficulty = _parse_difficulty(text)   # numeric 1-10
 
-    # Extract reward and clamp any runaway values
+    # Extract reward and clamp any runaway Kharma values
     reward_match = re.search(r"[Rr]eward:\s*([^\n\|*]+)", text)
     reward = reward_match.group(1).strip() if reward_match else "See posting"
-    # Sanity-check: replace absurd Kharma values (> 1500) with tier-appropriate cap
-    _kharma_hit = re.search(r"(\d[\d,]*)\s*Kharma", reward, re.IGNORECASE)
-    if _kharma_hit:
-        _kval = int(_kharma_hit.group(1).replace(",", ""))
-        _tier_kharma_caps = {
-            "local": 0, "patrol": 0,                          # no Kharma on green tiers
-            "standard": 40, "escort": 40, "bounty": 40,       # 🟡 optional
-            "investigation": 55, "social": 55,                # 🟡 optional
-            "dungeon": 55, "rift": 55, "major": 55,           # 🟠
-            "combat": 55, "heist": 55,
-            "inter-guild": 110, "high-stakes": 110,            # 🔴
-            "epic": 285, "divine": 285, "tower": 285,          # 🟣 (scaled at CR19)
-        }
-        _cap = _tier_kharma_caps.get(tier, 600)
-        if _kval > _cap:
-            reward = re.sub(
-                r"\d[\d,]*\s*Kharma",
-                f"{_cap} Kharma",
-                reward,
-                flags=re.IGNORECASE,
-            )
-            logger.warning(f"⚠️ Reward clamped: {_kval} Kharma → {_cap} Kharma (tier={tier})")
+    reward = _clamp_kharma(reward, difficulty)
 
     # Extract opposing faction
     opposing_faction = ""
@@ -1993,20 +2599,20 @@ def _parse_mission(text: str) -> dict:
         if raw_opposes.lower() not in ("none", "n/a", "", "none."):
             opposing_faction = raw_opposes
 
-    # Strip beat labels the model might echo back ("BEAT 1 — SITUATION:", "HOOK —", etc.)
+    # Strip beat labels the model might echo back ("BEAT 1 — SITUATION:", "HOOK """, etc.)
     clean_text = re.sub(
-        r'\bBEAT\s+\d+\s*[—–-]\s*(?:SITUATION|SENSORY ANCHOR|STAKES|HOOK)?[:\s]*',
+        r'\bBEAT\s+\d+\s*[""—-]\s*(?:SITUATION|SENSORY ANCHOR|STAKES|HOOK)?[:\s]*',
         '',
         text,
         flags=re.IGNORECASE,
     )
-    clean_text = re.sub(r'\bHOOK\s*[—–-]\s*', '', clean_text, flags=re.IGNORECASE)
+    clean_text = re.sub(r'\bHOOK\s*[""—-]\s*', '', clean_text, flags=re.IGNORECASE)
     clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
 
     # Extract clean story paragraph and contact line for embed display
     public_text, contact, private_notes = _extract_story_contact_and_notes(clean_text)
     if "public post:" not in clean_text.lower() and "public pitch:" not in clean_text.lower():
-        contact_name = contact.split(",", 1)[0].split("—", 1)[0].split("-", 1)[0].strip()
+        contact_name = contact.split(",", 1)[0].split('"', 1)[0].split("-", 1)[0].strip()
         contact_suffix = f" Speak with {contact_name} for public details." if contact_name else ""
         public_text = f"{faction} is seeking a crew for **{title}**.{contact_suffix}"
 
@@ -2015,15 +2621,16 @@ def _parse_mission(text: str) -> dict:
         "faction": faction,
         "type": mission_type,
         "tier": tier,
+        "difficulty": difficulty,    # numeric 1-10
         "reward": reward,
         "opposing_faction": opposing_faction,
         "body": clean_text,
         "public_text": public_text,
         "story_text": public_text,
         "private_notes": private_notes,
-        "contact": contact,          # "NPC Name, location — detail"
+        "contact": contact,
         "posted_at": datetime.utcnow().isoformat(),
-        "expires_at": _expiry_for_tier(tier).isoformat(),
+        "expires_at": _expiry_for_tier(difficulty or tier).isoformat(),
         "resolved": False,
         "message_id": None,
     }
@@ -2062,9 +2669,14 @@ def _load_characters() -> List[dict]:
     return []
 
 
-def _personal_expiry_for_tier(tier: str) -> datetime:
-    tier_key = tier.lower().strip()
-    lo, hi = PERSONAL_TIER_EXPIRY.get(tier_key, PERSONAL_DEFAULT_EXPIRY)
+def _personal_expiry_for_tier(tier_or_difficulty) -> datetime:
+    """Return personal mission expiry. Accepts numeric difficulty (1-10) or legacy tier string."""
+    try:
+        d = int(tier_or_difficulty)
+        lo, hi = PERSONAL_DIFFICULTY_EXPIRY.get(max(1, min(10, d)), PERSONAL_DEFAULT_EXPIRY)
+    except (TypeError, ValueError):
+        tier_key = str(tier_or_difficulty).lower().strip()
+        lo, hi = PERSONAL_TIER_EXPIRY.get(tier_key, PERSONAL_DEFAULT_EXPIRY)
     days = random.randint(lo, hi)
     return datetime.utcnow() + timedelta(days=days)
 
@@ -2126,6 +2738,54 @@ _PERSONAL_MISSION_ANGLES = [
 ]
 
 
+def _real_anchors_block(character: dict) -> str:
+    """Pull REAL campaign nouns (NPCs, factions, locations, items) so personal
+    missions are built from actual people and places instead of invented filler
+    ('the Plow', 'the Hound', 'Feathers', 'the Axe')."""
+    org = (character.get("ORGANIZATIONS", "") or "").split(",")[0].strip()
+    lines: List[str] = []
+    npcs: List[dict] = []
+    try:
+        if org:
+            npcs = raw_query(
+                "SELECT name, role, faction FROM npcs WHERE status IN ('alive','injured','undead') "
+                "AND faction LIKE %s ORDER BY RAND() LIMIT 4", (f"%{org}%",)) or []
+        seen = {n["name"] for n in npcs}
+        for n in (raw_query("SELECT name, role, faction FROM npcs WHERE status IN ('alive','injured') ORDER BY RAND() LIMIT 8") or []):
+            if n["name"] not in seen:
+                npcs.append(n); seen.add(n["name"])
+            if len(npcs) >= 6:
+                break
+    except Exception as e:
+        logger.debug(f"anchor npcs skipped: {e}")
+    if npcs:
+        lines.append("REAL NPCs (use one as the named contact; others as targets, rivals, or leads -- exact names):")
+        for n in npcs[:6]:
+            extra = " - ".join(x for x in [(n.get("role") or "").strip(), (n.get("faction") or "").strip()] if x)
+            lines.append(f"  - {n['name']}" + (f" ({extra})" if extra else ""))
+    try:
+        facs = raw_query("SELECT faction_name FROM faction_reputation ORDER BY RAND() LIMIT 5") or []
+        if facs:
+            lines.append("REAL FACTIONS (exact names): " + ", ".join(f["faction_name"] for f in facs))
+    except Exception as e:
+        logger.debug(f"anchor factions skipped: {e}")
+    try:
+        locs = raw_query("SELECT name, district FROM gazetteer_places ORDER BY RAND() LIMIT 6") or []
+        if locs:
+            lines.append("REAL LOCATIONS (exact names): " + "; ".join(f"{l['name']} ({l['district']})" for l in locs))
+    except Exception as e:
+        logger.debug(f"anchor locations skipped: {e}")
+    try:
+        items = raw_query("SELECT name FROM epic_gear_pool WHERE enabled = 1 ORDER BY RAND() LIMIT 5") or []
+        if items:
+            lines.append("REAL ITEMS (if the job centers on an object, use a real one): " + ", ".join(i["name"] for i in items))
+    except Exception as e:
+        logger.debug(f"anchor items skipped: {e}")
+    if not lines:
+        return ""
+    return "REAL CAMPAIGN ANCHORS -- build the mission from these, not invented filler:\n" + "\n".join(lines)
+
+
 def _build_personal_mission_prompt(character: dict, recent_missions: List[dict]) -> str:
     name = character.get("NAME", "Unknown")
     species = character.get("SPECIES", "Unknown")
@@ -2148,6 +2808,8 @@ def _build_personal_mission_prompt(character: dict, recent_missions: List[dict])
         recent_block = "\nRECENT PERSONAL MISSIONS FOR THIS CHARACTER (do not repeat):\n" + \
                        "\n".join(m.get("title", "") for m in personal_past[-3:])
 
+    anchors_block = _real_anchors_block(character)
+
     return f"""{_LORE}
 
 TARGET CHARACTER:
@@ -2162,14 +2824,16 @@ Personality: {personality}
 Oracle Notes: {oracle_notes}
 {recent_block}
 
+{anchors_block}
+
 ---
 You are the Undercity mission board. Generate ONE personal mission contract specifically for {name}.
 Mission angle: {angle}
 
 REQUIRED FORMAT — output exactly this, nothing else:
 
-**[FACTION NAME] — MISSION TITLE**
-*Type: {personal_type} | Tier: [difficulty] | Expires: TBD | Reward: [X EC + any extras]*
+**FACTION NAME — MISSION TITLE**
+*Type: {personal_type} | Difficulty: [1-10] | Expires: TBD | Reward: [X EC + any extras]*
 *Opposes: [faction name if this mission works AGAINST another faction, or "None"]*
 
 CRITICAL: Type must be ONE SHORT LABEL — e.g. "Recovery", "Dungeon Delve", "Investigation".
@@ -2187,7 +2851,9 @@ RULES:
 - Do NOT use difficulty "rift" for personal missions — Rifts are city-wide emergencies, not personal contracts
 - Rewards MUST stay within the REWARD HARD LIMITS in the lore block above. Never write Kharma over 1200.
 - Weave {name}'s identity, class, species, or history into why they are specifically being asked
-- Invent fresh named NPCs, exact EC rewards, precise locations
+- ANCHOR IN REAL DATA: the contact MUST be one of the REAL NPCs listed above, set at a REAL LOCATION listed above, and (if a faction is involved) a REAL FACTION listed above. Use the exact names. Do NOT invent new NPCs, factions, or places when real ones are provided.
+- NO GENERIC FILLER TITLES OR THEMES: never build the mission around invented objects like "The Plow", "The Hound", "Feathers", "The Axe", "The Crown", or similar. The title should reference the real NPC, faction, place, or item actually involved.
+- Set exact EC rewards within the limits above
 - Do NOT put {name} in the bold header line — save it for the body text
 - No preamble, no sign-off. Output the mission post only.
 - If your response contains anything other than the mission post, you have failed."""
@@ -2219,7 +2885,7 @@ async def post_personal_mission(channel, character: dict) -> bool:
 
     mission = _parse_mission(text)
     mission["personal_for"] = name
-    expires_dt = _personal_expiry_for_tier(mission["tier"])
+    expires_dt = _personal_expiry_for_tier(mission.get("difficulty") or mission["tier"])
     mission["expires_at"] = expires_dt.isoformat()
     days_left = (expires_dt - datetime.utcnow()).days
 
@@ -2260,7 +2926,7 @@ def next_personal_mission_seconds() -> int:
 # ---------------------------------------------------------------------------
 
 def _load_party_list() -> List[str]:
-    """Load named parties from MySQL (falls back to adventurer_parties.txt)."""
+    """Load named parties from MySQL adventurer_parties table."""
     try:
         rows = raw_query("SELECT party_name FROM adventurer_parties ORDER BY party_name") or []
         if rows:
@@ -2270,41 +2936,62 @@ def _load_party_list() -> List[str]:
     return []
 
 
-def _load_used_parties() -> List[str]:
-    """Load used parties list from database."""
+_USED_PARTIES_READY = False
+
+
+def _ensure_used_parties_table() -> None:
+    """`used_parties` -- which crews have already been handed a contract.
+
+    Was a JSON list of 134 names that had to be decoded in full to answer "has
+    this party been used", and rewritten in full to record one more. The name is
+    the key, so the UNIQUE index answers both.
+    """
+    global _USED_PARTIES_READY
+    if _USED_PARTIES_READY:
+        return
     try:
-        rows = raw_query(
-            "SELECT state_value FROM global_state WHERE state_key = 'used_parties'"
+        raw_execute(
+            """
+            CREATE TABLE IF NOT EXISTS used_parties (
+                id         INT AUTO_INCREMENT PRIMARY KEY,
+                party_name VARCHAR(200) NOT NULL,
+                used_at    DATETIME NOT NULL,
+                UNIQUE KEY uniq_party (party_name)
+            )
+            """,
+            (),
         )
-        if rows and rows[0].get("state_value"):
-            data = rows[0]["state_value"]
-            if isinstance(data, str):
-                data = json.loads(data)
-            return data if isinstance(data, list) else []
-        return []
+        _USED_PARTIES_READY = True
+    except Exception as e:
+        logger.error(f"used_parties schema init failed: {e}")
+
+
+def _load_used_parties() -> List[str]:
+    """Every party that has already been used."""
+    _ensure_used_parties_table()
+    try:
+        rows = raw_query("SELECT party_name FROM used_parties ORDER BY id") or []
+        return [r["party_name"] for r in rows if r.get("party_name")]
     except Exception:
         return []
 
 
 def _save_used_parties(used: List[str]) -> None:
-    """Save used parties list to database."""
-    try:
-        data = json.dumps(used, ensure_ascii=False)
-        existing = raw_query(
-            "SELECT id FROM global_state WHERE state_key = 'used_parties'"
-        )
-        if existing:
+    """Record parties as used. Additive -- a name already present stays."""
+    _ensure_used_parties_table()
+    now = datetime.now()
+    for name in (used or []):
+        name = str(name).strip()[:200]
+        if not name:
+            continue
+        try:
             raw_execute(
-                "UPDATE global_state SET state_value = %s WHERE state_key = 'used_parties'",
-                (data,)
+                "INSERT INTO used_parties (party_name, used_at) VALUES (%s,%s) "
+                "ON DUPLICATE KEY UPDATE used_at = used_at",
+                (name, now),
             )
-        else:
-            db.insert("global_state", {
-                "state_key": "used_parties",
-                "state_value": data
-            })
-    except Exception:
-        pass
+        except Exception:
+            pass
 
 
 async def _get_party_name() -> str:
@@ -2351,11 +3038,11 @@ async def _get_party_name() -> str:
 async def _generate_party_names(count: int = 20) -> List[str]:
     """Ask the AI to generate fresh adventurer party names."""
     prompt = f"""You are naming adventurer parties for a dark urban fantasy city called the Undercity.
-Parties are gritty, professional, mercenary in tone. Names should feel like real guild or company names —
+Parties are gritty, professional, mercenary in tone. Names should feel like real guild or company names ""
 not heroic fantasy stereotypes. Think noir, worn, specific.
 
 Generate exactly {count} unique adventurer party names.
-Output ONLY the names, one per line, no numbers, no explanations, no punctuation except what’s part of the name.
+Output ONLY the names, one per line, no numbers, no explanations, no punctuation except what's part of the name.
 If your response contains anything other than the list of names, you have failed."""
     text = await _generate(prompt)
     if not text:
@@ -2388,7 +3075,7 @@ Claiming party: {party_name}{party_block}
 Write a SHORT claim notice (2-3 lines) in the voice of the mission board.
 Format:
 ✅ **CONTRACT CLAIMED — {title}**
-*Taken by {party_name}. [1-2 sentences about what the party is known for or what they’re walking into.]*
+*Taken by {party_name}. [1-2 sentences about what the party is known for or what they're walking into.]*
 
 RULES:
 - Stay in-character, gritty, matter-of-fact
@@ -2408,7 +3095,7 @@ def _load_recent_news(max_chars: int = 600) -> str:
 def _build_urgent_claim_prompt(mission: dict, party_name: str, news_snippet: str) -> str:
     """Claim notice for missions that sat unclaimed long enough to trigger urgency pickup.
 
-    The party is stepping up *now* because of something happening in the world —
+    The party is stepping up *now* because of something happening in the world ""
     a news event, faction tension, or the job being too important to let lapse.
     """
     title   = mission.get("title",   "Unknown Contract")
@@ -2484,6 +3171,80 @@ RULES:
 - No preamble, no sign-off. Output only the withdrawal notice."""
 
 
+def _is_strange_occurrence_mission(mission: dict) -> bool:
+    """Return True when a mission should trigger returned-NPC cleanup."""
+    haystack = " ".join(
+        str(mission.get(key, ""))
+        for key in ("type", "mission_type", "title", "body", "public_text", "story_text")
+    ).lower()
+    return "strange occurrence" in haystack or "strange occurrences" in haystack
+
+
+def _extract_returned_npc_name(mission: dict) -> str:
+    """Find the named returned NPC from mission fields if one is present."""
+    baked = (mission.get("returned_npc_name") or "").strip()
+    if baked:
+        return baked
+    for key in ("npc_giver", "contact"):
+        raw = (mission.get(key) or "").strip()
+        if raw:
+            return raw.split(",", 1)[0].split('"', 1)[0].split("-", 1)[0].strip()
+
+    body = str(mission.get("body") or "")
+    for match in re.finditer(r'•\s*([^"\n]+)\s*', body):
+        name = match.group(1).strip()
+        if name:
+            return name
+    return ""
+
+
+async def _resolve_strange_occurrence_subject(
+    mission: dict,
+    results_channel=None,
+    consequences: Optional[list[str]] = None,
+) -> Optional[str]:
+    """
+    If a Strange Occurrences mission involved a returned NPC, mark them dead again.
+
+    This is used by both player and NPC-party completion paths so civic weird
+    cases resolve consistently no matter who took the contract.
+    """
+    if not _is_strange_occurrence_mission(mission):
+        return None
+
+    returned_name = _extract_returned_npc_name(mission)
+    if not returned_name:
+        return None
+
+    try:
+        rows = raw_query(
+            "SELECT name, status FROM npcs WHERE name = %s "
+            "AND status IN ('undead', 'doppelganger', 'returned') LIMIT 1",
+            (returned_name,),
+        ) or []
+        if not rows:
+            return None
+
+        prev_status = rows[0]["status"]
+        raw_execute(
+            "UPDATE npcs SET status='dead', deceased_at=NOW() WHERE name=%s",
+            (returned_name,),
+        )
+        note = f"⚰️ {returned_name} returned to the graveyard (was {prev_status})"
+        if consequences is not None:
+            consequences.append(note)
+        logger.info(f"Strange Occurrence resolved: {returned_name} ({prev_status} → dead)")
+        if results_channel:
+            await results_channel.send(
+                f"☠️ **{returned_name}** has been returned to the grave.\n"
+                f"The {prev_status} walks no more. May they rest this time."
+            )
+        return note
+    except Exception as exc:
+        logger.warning(f"Strange Occurrence graveyard update failed: {exc}")
+        return None
+
+
 # _schedule_claim removed — claims are now handled per-party in check_claims.
 # Each party independently rolls during the claim window rather than one party
 # being pre-assigned at post time.
@@ -2492,7 +3253,7 @@ RULES:
 async def check_claims(channel, client=None) -> None:
     """
     Called every hour alongside check_expirations.
-    For each unclaimed mission in the claim window (CLAIM_DAYS_MIN–CLAIM_DAYS_MAX days old),
+    For each unclaimed mission in the claim window (CLAIM_DAYS_MIN—CLAIM_DAYS_MAX days old),
     a sample of NPC parties each independently roll to claim it.
     First party to succeed takes the contract.
     """
@@ -2560,6 +3321,9 @@ async def check_claims(channel, client=None) -> None:
             _save_used_parties(used)
 
         party_name = winning_party
+        if not _claim_mission_atomically(int(mission.get("id") or 0), party_name):
+            logger.info(f"NPC claim lost race for mission: {mission.get('title', '?')}")
+            continue
 
         # Ensure profile exists before building the claim prompt
         try:
@@ -2571,7 +3335,7 @@ async def check_claims(channel, client=None) -> None:
             msg = await channel.fetch_message(mission["message_id"])
             await msg.delete()
         except Exception:
-            pass  # message already gone, that’s fine
+            pass  # message already gone, that's fine
 
         if is_urgent:
             news = _load_recent_news()
@@ -2592,8 +3356,9 @@ async def check_claims(channel, client=None) -> None:
         complete_dt = datetime.utcnow() + timedelta(
             seconds=random.randint(1 * 24 * 3600, 3 * 24 * 3600)
         )
-        # 80% chance they succeed, 20% they fail
-        npc_outcome = "complete" if random.random() < 0.80 else "fail"
+        # 80% baseline success; a faction-leader assassination is near-impossible (~1%).
+        _success_chance = 0.01 if mission.get("target_is_leader") else 0.80
+        npc_outcome = "complete" if random.random() < _success_chance else "fail"
 
         mission["claimed"]              = True
         mission["resolved"]             = False   # NOT resolved yet — waiting for completion
@@ -2614,7 +3379,7 @@ async def check_claims(channel, client=None) -> None:
                 client,
                 f"🎟️ NPC Party Claimed Mission — {mission['title']}",
                 f"**Claimed by:** {party_name}\n"
-                f"**Faction:** {faction} | **Tier:** {tier}\n"
+                f"**Faction:** {faction} | **Difficulty:** {_diff_word(mission)}\n"
                 f"*Expected outcome: {npc_outcome} in ~{(complete_dt - datetime.utcnow()).days + 1} day(s)*\n\n"
                 f"{mission.get('body', '').strip()}"
             )
@@ -2644,6 +3409,15 @@ async def check_npc_completions(channel, client=None) -> None:
     now      = datetime.utcnow()
     updated  = False
 
+    # Cap resolutions per hourly pass so a long outage drains as a steady
+    # stream of returning crews instead of one flood of notices, follow-up
+    # spawns, and casualties (26 were overdue after the 2026 summer downtime).
+    try:
+        _max_per_pass = int(os.getenv("NPC_COMPLETIONS_PER_PASS", "3"))
+    except Exception:
+        _max_per_pass = 3
+    _resolved_this_pass = 0
+
     for mission in missions:
         if mission.get("resolved"):
             continue
@@ -2658,6 +3432,9 @@ async def check_npc_completions(channel, client=None) -> None:
             continue
         if now < complete_dt:
             continue
+        if _resolved_this_pass >= _max_per_pass:
+            continue  # cap reached — the rest resolve on later passes
+        _resolved_this_pass += 1
 
         party_name = mission.get("claim_party", "Unknown Party")
         faction    = mission.get("faction", "")
@@ -2696,14 +3473,65 @@ RULES:
             results_ch = await _get_results_channel(client, fallback_channel=channel) if client else channel
             if results_ch:
                 await results_ch.send(notice + rep_footer)
+            await _resolve_strange_occurrence_subject(mission, results_channel=results_ch)
             logger.info(f"🏆 NPC completed: {title} by {party_name}")
+
+            # Record outcome for world memory and website display
+            from src.mission_outcomes import save_outcome
+            save_outcome({
+                "mission_id":       mission.get("id") or None,
+                "mission_title":    title,
+                "faction":          faction,
+                "opposing_faction": mission.get("opposing_faction", ""),
+                "tier":             tier,
+                "completed_by":     party_name,
+                "completed_at":     now.strftime("%Y-%m-%d"),
+                "result":           "completed",
+                "npcs_killed":      "",   # NPC parties do not kill named NPCs
+                "key_decisions":    "",
+                "location_changes": "",
+                "loose_threads":    "",
+                "notable_moments":  notice,
+                "consequences":     [],
+            })
+
+            mission["completed"] = True
+
+            # Track infiltration recon, then spawn the follow-up heist it scouted.
+            try:
+                if "infiltr" in str(mission.get("type") or mission.get("mission_type") or "").lower():
+                    from src.db_api import record_recon_outcome_for_mission
+                    _rid = record_recon_outcome_for_mission(
+                        mission.get("id"), "success", party_name=party_name, details=notice[:480],
+                        host_faction=mission.get("opposing_faction", "") or "", hiring_faction=faction,
+                        target=title,
+                    )
+                    if _rid:
+                        _spawn_followup_heist(mission, _rid, party_name)
+            except Exception as _recon_err:
+                logger.debug(f"recon record/spawn (NPC complete) skipped: {_recon_err}")
+            _record_investigation_recon(mission, "success", party_name, notice)
+
+            # A completed assassination of a REAL NPC injures them; the lifecycle
+            # then decides recovery or a move to the graveyard.
+            try:
+                _mt = str(mission.get("type") or mission.get("mission_type") or "").lower()
+                if (any(k in _mt for k in ("assassin", "eliminate", "wet work", "contract kill"))
+                        and mission.get("target_is_real") and mission.get("target_npc_name")):
+                    from src.npc_lifecycle import injure_npc_by_name
+                    injure_npc_by_name(mission["target_npc_name"], cause=f"contract fulfilled by {party_name}")
+            except Exception as _inj_err:
+                logger.debug(f"assassination injury skipped: {_inj_err}")
+
+            # Butterfly effect: ripple the success into the wider world.
+            _apply_mission_consequences(mission, True, party_name)
 
             if client:
                 party_line   = f"\n{format_party_rank_change(party_rep)}" if party_rep["shifted"] else f"\n📊 {party_name}: {party_rep['new_tier']} ({party_rep['points']:+d}/{PARTY_POINTS_TO_SHIFT})"
                 await _dm_notify(
                     client,
                     f"🏆 NPC Party Completed — {title}",
-                    f"**Party:** {party_name} | **Faction:** {faction} | **Tier:** {tier.upper()}"
+                    f"**Party:** {party_name} | **Faction:** {faction} | **Difficulty:** {_diff_word(mission)}"
                     f"{party_line}\n\n"
                     f"{mission.get('body', '').strip()}"
                 )
@@ -2740,12 +3568,49 @@ RULES:
                 await results_ch.send(notice + rep_footer)
             logger.info(f"💥 NPC failed: {title} by {party_name}")
 
+            # Record outcome for world memory and website display
+            from src.mission_outcomes import save_outcome
+            save_outcome({
+                "mission_id":       mission.get("id") or None,
+                "mission_title":    title,
+                "faction":          faction,
+                "opposing_faction": mission.get("opposing_faction", ""),
+                "tier":             tier,
+                "completed_by":     party_name,
+                "completed_at":     now.strftime("%Y-%m-%d"),
+                "result":           "failed",
+                "npcs_killed":      "",   # NPC parties do not kill named NPCs
+                "key_decisions":    "",
+                "location_changes": "",
+                "loose_threads":    "",
+                "notable_moments":  notice,
+                "consequences":     [],
+            })
+
+            mission["failed"] = True
+
+            # Track infiltration recon (a failed scout still tells follow-up crews something).
+            try:
+                if "infiltr" in str(mission.get("type") or mission.get("mission_type") or "").lower():
+                    from src.db_api import record_recon_outcome_for_mission
+                    record_recon_outcome_for_mission(
+                        mission.get("id"), "failure", party_name=party_name, details=notice[:480],
+                        host_faction=mission.get("opposing_faction", "") or "", hiring_faction=faction,
+                        target=title,
+                    )
+            except Exception as _recon_err:
+                logger.debug(f"recon record (NPC fail) skipped: {_recon_err}")
+
+            # Butterfly effect: ripple the failure into the wider world.
+            _apply_mission_consequences(mission, False, party_name)
+            _record_investigation_recon(mission, "failure", party_name, notice)
+
             if client:
                 party_line   = f"\n{format_party_rank_change(party_rep)}" if party_rep["shifted"] else f"\n📊 {party_name}: {party_rep['new_tier']} ({party_rep['points']:+d}/{PARTY_POINTS_TO_SHIFT})"
                 await _dm_notify(
                     client,
                     f"💥 NPC Party Failed — {title}",
-                    f"**Party:** {party_name} | **Faction:** {faction} | **Tier:** {tier.upper()}"
+                    f"**Party:** {party_name} | **Faction:** {faction} | **Difficulty:** {_diff_word(mission)}"
                     f"{party_line}\n\n"
                     f"{mission.get('body', '').strip()}"
                 )
@@ -2946,6 +3811,7 @@ class _MissionQuestionnaireModal(discord.ui.Modal):
 
         # Build outcome record from questionnaire answers
         outcome = {
+            "mission_id":        mission.get("id") or None,
             "mission_title":     mission.get("title", "Unknown"),
             "faction":           faction,
             "opposing_faction":  mission.get("opposing_faction", ""),
@@ -2967,6 +3833,20 @@ class _MissionQuestionnaireModal(discord.ui.Modal):
 
         # Save to persistent memory
         save_outcome(outcome)
+        _record_investigation_recon(
+            mission,
+            "success",
+            claimer,
+            " | ".join(
+                part for part in (
+                    outcome.get("key_decisions", ""),
+                    outcome.get("location_changes", ""),
+                    outcome.get("loose_threads", ""),
+                    outcome.get("notable_moments", ""),
+                )
+                if part
+            ),
+        )
 
         # Generate completion notice
         prompt = _build_complete_prompt(mission, claimer)
@@ -2991,37 +3871,11 @@ class _MissionQuestionnaireModal(discord.ui.Modal):
         if results_channel:
             await results_channel.send(notice)
 
-        # Strange Occurrences: if the mission's contact NPC is undead/doppelganger/returned,
-        # the party has dealt with them — send them back to the graveyard.
-        _npc_giver_raw = (mission.get("npc_giver") or "").strip()
-        if _npc_giver_raw:
-            _returned_name = _npc_giver_raw.split(",")[0].strip()
-            if _returned_name:
-                try:
-                    _returned_rows = raw_query(
-                        "SELECT name, status FROM npcs WHERE name = %s "
-                        "AND status IN ('undead', 'doppelganger', 'returned') LIMIT 1",
-                        (_returned_name,),
-                    ) or []
-                    if _returned_rows:
-                        _prev_status = _returned_rows[0]["status"]
-                        raw_execute(
-                            "UPDATE npcs SET status='dead', deceased_at=NOW() WHERE name=%s",
-                            (_returned_name,),
-                        )
-                        consequences.append(
-                            f"⚰️ {_returned_name} returned to the graveyard (was {_prev_status})"
-                        )
-                        logger.info(
-                            f"Strange Occurrence resolved: {_returned_name} ({_prev_status} → dead)"
-                        )
-                        if results_channel:
-                            await results_channel.send(
-                                f"☠️ **{_returned_name}** has been returned to the grave.\n"
-                                f"The {_prev_status} walks no more. May they rest this time."
-                            )
-                except Exception as _se:
-                    logger.warning(f"Strange Occurrence graveyard update failed: {_se}")
+        await _resolve_strange_occurrence_subject(
+            mission,
+            results_channel=results_channel,
+            consequences=consequences,
+        )
 
         mission["completed"] = True
         mission["resolved"]  = True
@@ -3172,6 +4026,7 @@ class _MissionFailModal(discord.ui.Modal):
 
         # Build outcome record
         outcome = {
+            "mission_id":      mission.get("id") or None,
             "mission_title":   mission.get("title", "Unknown"),
             "faction":         faction,
             "tier":            mission.get("tier", "standard"),
@@ -3189,6 +4044,18 @@ class _MissionFailModal(discord.ui.Modal):
         consequences = process_outcome_consequences(outcome)
         outcome["consequences"] = consequences
         save_outcome(outcome)
+        _record_investigation_recon(
+            mission,
+            "failure",
+            claimer,
+            " | ".join(
+                part for part in (
+                    outcome.get("key_decisions", ""),
+                    outcome.get("loose_threads", ""),
+                )
+                if part
+            ),
+        )
 
         # Generate failure notice
         fail_prompt = f"""You are the Undercity mission board posting a failure notice.
@@ -3264,6 +4131,9 @@ async def handle_reaction_claim(reaction, user, dm_id: int, client=None) -> None
         return
 
     player_name = user.display_name
+    if not _claim_mission_atomically(int(mission.get("id") or 0), player_name):
+        logger.info(f"Reaction claim lost race for mission: {mission.get('title', '?')}")
+        return
 
     # Claim immediately so two fast reactions cannot both generate modules.
     mission["claimed"]          = True
@@ -3294,16 +4164,11 @@ async def handle_reaction_claim(reaction, user, dm_id: int, client=None) -> None
     _save_missions(missions)
     logger.info(f"⚔️ Mission claimed by player: {mission['title']} → {player_name}")
 
-    # Auto-generate mission module in background
+    # Auto-generate mission module via durable worker.
     if client:
-        try:
-            from src.cogs.module_gen import generate_and_post_module
-            asyncio.get_event_loop().create_task(
-                generate_and_post_module(mission, player_name, client)
-            )
-            logger.info(f"📖 Module generation queued for '{mission['title']}'")
-        except Exception as e:
-            logger.warning(f"📖 Could not queue module generation: {e}")
+        job_id = _queue_module_generation(mission, player_name)
+        if job_id:
+            logger.info(f"Module generation job #{job_id} queued for '{mission['title']}'")
 
     # Send DM to game master with outcome buttons
     if client:
@@ -3316,7 +4181,7 @@ async def handle_reaction_claim(reaction, user, dm_id: int, client=None) -> None
             await dm_user.send(
                 f"⚔️ **Mission Claimed — {mission['title']}**\n"
                 f"**Claimer:** {player_name}{personal}\n"
-                f"**Faction:** {faction} | **Tier:** {tier}\n"
+                f"**Faction:** {faction} | **Difficulty:** {_diff_word(mission)}\n"
                 f"*When the mission resolves, press a button below.*",
                 view=view
             )
@@ -3336,18 +4201,42 @@ async def handle_dashboard_claim(mission_id: int, player_name: str = "DM Dashboa
     """
     import logging
     logger = logging.getLogger(__name__)
+    try:
+        from src.db_api import set_global_state as _set_claim_state
+    except Exception:
+        _set_claim_state = None
+
+    def _claim_state(state: str, message: str, **extra) -> None:
+        if not _set_claim_state:
+            return
+        try:
+            _set_claim_state(f"dashboard_claim_status:{int(mission_id)}", {
+                "state": state,
+                "mission_id": int(mission_id),
+                "message": message,
+                "updated_at": datetime.utcnow().isoformat(),
+                **extra,
+            })
+        except Exception as exc:
+            logger.warning(f"Dashboard claim status update failed: {exc}")
 
     missions = _load_missions()
     mission_index = next((i for i, m in enumerate(missions) if int(m.get("id") or 0) == int(mission_id)), None)
     if mission_index is None:
         logger.warning(f"⚔️ Dashboard claim: mission ID {mission_id} not found")
+        _claim_state("failed", "Mission not found")
         return False
 
     mission = missions[mission_index]
     if mission.get("resolved") or mission.get("claimed") or mission.get("status") == "claimed":
         logger.info(f"⚔️ Dashboard claim ignored; mission already claimed/resolved: {mission.get('title', '?')}")
+        _claim_state("claimed", "Mission is already claimed", title=mission.get("title", "Unknown Mission"))
         return False
 
+    _claim_state("claiming", "Bot is claiming the Discord board post", title=mission.get("title", "Unknown Mission"))
+    if not _claim_mission_atomically(int(mission.get("id") or 0), player_name):
+        _claim_state("claimed", "Mission was already claimed by another actor", title=mission.get("title", "Unknown Mission"))
+        return False
     mission["claimed"] = True
     mission["resolved"] = False
     mission["player_claimer"] = player_name
@@ -3392,13 +4281,12 @@ async def handle_dashboard_claim(mission_id: int, player_name: str = "DM Dashboa
 
     if client:
         try:
-            from src.cogs.module_gen import generate_and_post_module
-            asyncio.get_running_loop().create_task(
-                generate_and_post_module(mission, player_name, client)
-            )
-            logger.info(f"📖 Module generation queued for dashboard claim '{mission['title']}'")
+            job_id = _queue_module_generation(mission, player_name)
+            _claim_state("module_queued", "Mission claimed; module generation queued", title=mission.get("title", "Unknown Mission"), module_job_id=job_id)
+            logger.info(f"Module generation job #{job_id} queued for dashboard claim '{mission['title']}'")
         except Exception as e:
-            logger.warning(f"📖 Could not queue dashboard module generation: {e}")
+            _claim_state("failed", f"Could not queue module generation: {e}", title=mission.get("title", "Unknown Mission"))
+            logger.warning(f"Could not queue dashboard module generation: {e}")
 
         dm_id = int(os.getenv("DM_USER_ID", 0))
         if dm_id:
@@ -3411,7 +4299,7 @@ async def handle_dashboard_claim(mission_id: int, player_name: str = "DM Dashboa
                 await dm_user.send(
                     f"⚔️ **Mission Claimed — {mission['title']}**\n"
                     f"**Claimer:** {player_name}{personal}\n"
-                    f"**Faction:** {faction} | **Tier:** {tier}\n"
+                    f"**Faction:** {faction} | **Difficulty:** {_diff_word(mission)}\n"
                     f"*When the mission resolves, press a button below.*",
                     view=view,
                 )
@@ -3478,7 +4366,7 @@ async def handle_reaction_complete(reaction, user, dm_id: int, client=None) -> N
             client,
             f"🏆 Mission Completed — {mission['title']}",
             f"**Completed by:** {claimer}\n"
-            f"**Faction:** {faction} | **Tier:** {tier}"
+            f"**Faction:** {faction} | **Difficulty:** {_diff_word(mission)}"
             f"{rep_line}\n\n"
             f"{mission.get('body', '').strip()}"
         )
@@ -3559,10 +4447,366 @@ RULES:
             client,
             f"💥 Mission Failed — {mission['title']}",
             f"**Failed by:** {claimer}\n"
-            f"**Faction:** {faction} | **Tier:** {tier}"
+            f"**Faction:** {faction} | **Difficulty:** {_diff_word(mission)}"
             f"{rep_line}\n\n"
             f"{mission.get('body', '').strip()}"
         )
+
+
+def _spawn_followup_heist(source_mission: dict, dossier_id: int, party_name: str) -> None:
+    """A successful infiltration that cased a steal-able score spawns its follow-up
+    heist as a new active mission, carrying the recon dossier id forward as a hard
+    parent link. The dossier is reserved so no other job grabs it."""
+    try:
+        import json as _json
+        import re as _re
+        from src.db_api import get_recon_by_id, create_mission, mark_recon_consumed
+        rec = get_recon_by_id(dossier_id)
+        if not rec:
+            return
+        dossier = rec.get("dossier") or {}
+        target  = rec.get("target") or dossier.get("target") or ""
+        kind    = (rec.get("target_kind") or dossier.get("target_kind") or "").lower()
+        intel   = f"{target} {dossier.get('target', '')}".lower()
+        # Only scouts that cased a steal-able score spawn a heist (cult vigils etc. don't).
+        heist_worthy = kind == "item" or any(w in intel for w in ("heist", "vault", "floor plan", "prize", "shipment", "ledger", "relic"))
+        if not heist_worthy:
+            return
+        hiring   = rec.get("hiring_faction") or source_mission.get("faction") or "Independent"
+        host     = rec.get("host_faction") or source_mission.get("opposing_faction") or "a private owner"
+        venue    = rec.get("venue") or ""
+        district = rec.get("district") or ""
+        event    = dossier.get("event") or rec.get("event_name") or "the scout"
+        score    = target or "the scouted prize"
+        score_clean = _re.sub(r"^(the|a|an)\s+", "", score, flags=_re.I).strip() or score
+        tier     = source_mission.get("tier") or "standard"
+        title    = f"The {score_clean.title()} Job"
+        body = (
+            f"Recon is in. {party_name or 'A scouting crew'} cased {venue or 'the target'}"
+            + (f" in the {district}" if district else "")
+            + f" during {event}. {hiring} wants {score} lifted from {host} before the window closes."
+        )
+        mj = {
+            "type": "Heist", "title": title, "faction": hiring, "opposing_faction": host,
+            "tier": tier, "difficulty": source_mission.get("difficulty") or 5,
+            "contact": source_mission.get("contact") or "", "body": body,
+            "reward": source_mission.get("reward") or "See posting",
+            "parent_recon_id": dossier_id, "parent_mission_id": source_mission.get("id"),
+            "target": score,
+        }
+        new_id = create_mission({
+            "title": title, "faction": hiring, "difficulty": str(mj["difficulty"]),
+            "tier": tier, "status": "active",
+            "mission_json": _json.dumps(mj, ensure_ascii=False, default=str),
+        })
+        if new_id:
+            mark_recon_consumed(dossier_id, new_id)  # reserve it for this follow-up
+            logger.info(f"🧩 Infiltration success spawned follow-up heist #{new_id}: {title!r} (recon #{dossier_id})")
+    except Exception as e:
+        logger.debug(f"spawn followup heist skipped: {e}")
+
+
+def _record_investigation_recon(source_mission: dict, outcome: str, party_name: str, details: str = "") -> int:
+    """Turn investigation outcomes into durable recon for stealth follow-ups."""
+    try:
+        mtype = str(source_mission.get("type") or source_mission.get("mission_type") or "").lower()
+        if "investig" not in mtype:
+            return 0
+        from src.db_api import record_recon_outcome_for_mission
+        usable_outcome = "partial" if outcome == "success" else "failure"
+        return record_recon_outcome_for_mission(
+            source_mission.get("id"),
+            usable_outcome,
+            party_name=party_name,
+            details=details[:480],
+            host_faction=source_mission.get("opposing_faction", "") or "",
+            hiring_faction=source_mission.get("faction", "") or "",
+            target=source_mission.get("title", ""),
+            target_kind="intel",
+            venue=source_mission.get("location", "") or source_mission.get("primary_location", ""),
+            district=source_mission.get("location", "") or source_mission.get("primary_location", ""),
+            event_name=source_mission.get("title", ""),
+        )
+    except Exception as e:
+        logger.debug(f"investigation recon record skipped: {e}")
+        return 0
+
+
+def _adjust_faction_rep(name: str, delta: int) -> None:
+    """Nudge a faction's reputation score (the world reacting to a mission outcome)."""
+    if not name or not delta:
+        return
+    try:
+        from src.db_api import get_faction_reputation, set_faction_reputation
+        rep = get_faction_reputation(name) or {}
+        score = int(rep.get("reputation_score") or 0) + int(delta)
+        set_faction_reputation(name, score)
+    except Exception as e:
+        logger.debug(f"faction rep adjust skipped ({name}): {e}")
+
+
+def _spawn_followup(source_mission: dict, m_type: str, title: str, faction: str, opposing: str, body: str, **extra) -> int:
+    """Spawn a follow-up mission (a -> b cause/effect). Guarded against board flood."""
+    try:
+        if _count_active_normal() >= MAX_ACTIVE_NORMAL:
+            return 0
+        import json as _json
+        from src.db_api import create_mission
+        mj = {
+            "type": m_type, "title": title, "faction": faction or "Independent",
+            "opposing_faction": opposing or "", "tier": source_mission.get("tier") or "standard",
+            "difficulty": source_mission.get("difficulty") or 5, "body": body,
+            "reward": source_mission.get("reward") or "See posting",
+            "parent_mission_id": source_mission.get("id"),
+        }
+        mj.update(extra or {})
+        new_id = create_mission({
+            "title": title, "faction": mj["faction"], "difficulty": str(mj["difficulty"]),
+            "tier": mj["tier"], "status": "active",
+            "mission_json": _json.dumps(mj, ensure_ascii=False, default=str),
+        })
+        if new_id:
+            logger.info(f"🦋 Butterfly: {source_mission.get('type','?')} outcome spawned {m_type} #{new_id}: {title!r}")
+        return new_id or 0
+    except Exception as e:
+        logger.debug(f"spawn followup skipped: {e}")
+        return 0
+
+
+def _mission_district(mission: dict) -> str:
+    """Best-effort: return a real district name literally mentioned in the mission,
+    matched against the known district list. Empty string if none is confident.
+    Keeps district-wealth ripples from ever writing a garbage district."""
+    try:
+        from src.area_generator import get_all_district_names
+        names = get_all_district_names() or []
+    except Exception:
+        names = []
+    if not names:
+        return ""
+    hay = " ".join(str(mission.get(k) or "") for k in ("title", "body", "public_text", "story_text")).lower()
+    for d in sorted(names, key=len, reverse=True):  # longest first: 'Outer Wall' beats stray 'Wall'
+        if d and d.lower() in hay:
+            return d
+    return ""
+
+
+def _district_wealth(mission: dict, delta: int, reason: str) -> None:
+    """Ripple a territorial/economic outcome into district wealth (a -> world).
+    No-ops silently when the mission's district cannot be confidently resolved."""
+    try:
+        dist = _mission_district(mission)
+        if not dist:
+            return
+        from src.db_api import adjust_district_wealth
+        adjust_district_wealth(dist, int(delta), reason)
+        logger.info(f"🦋 Butterfly: {mission.get('type','?')} shifted {dist} wealth {delta:+d} ({reason})")
+    except Exception as e:
+        logger.debug(f"district wealth ripple skipped: {e}")
+
+
+def _battlefield_casualty(faction: str, label: str, chance: float = 0.40) -> None:
+    """A violent outcome (battle/assault/ambush) may wound a non-leader member of the
+    LOSING faction; the NPC lifecycle then resolves recovery (~90%) or graveyard (~10%).
+    Gated by probability and never targets faction leaders (CLAUDE.md guardrail)."""
+    if not faction or random.random() >= chance:
+        return
+    try:
+        from src.npc_lifecycle import wound_random_faction_member
+        name = wound_random_faction_member(faction, cause=label)
+        if name:
+            logger.info(f"Butterfly: {label} wounded {name} ({faction}) -- lifecycle resolves recovery or death")
+    except Exception as e:
+        logger.debug(f"battlefield casualty skipped: {e}")
+
+
+def _apply_mission_consequences(mission: dict, success: bool, party_name: str) -> None:
+    """Butterfly effect: a resolved mission ripples into faction standing and, sometimes,
+    a spawned follow-up. Infiltration and Assassination are handled at their own hooks;
+    this covers the rest. Faction-rep nudges always apply; spawns are gated."""
+    import random as _r
+    mtype = str(mission.get("type") or mission.get("mission_type") or "").lower()
+    faction = mission.get("faction") or ""        # the employer / actor
+    opp = mission.get("opposing_faction") or ""   # the other side / victim
+
+    # The claiming NPC crew pays a blood price on violent work. party_lifecycle
+    # owns the mutation (gated + guarded there: protected parties skipped, one
+    # wound resolved by the NPC lifecycle, wipeouts rare and fail-only).
+    try:
+        from src.party_lifecycle import mission_party_casualties
+        _pc = mission_party_casualties(party_name, mission, success)
+        if _pc.get("destroyed"):
+            logger.info(f"Butterfly: crew '{party_name}' was destroyed in the field during '{mission.get('title', '')}'")
+            try:
+                from src.news_feed import _write_memory
+                _write_memory(f"The adventuring crew '{party_name}' was destroyed in the field during '{mission.get('title', '')}'. Wounded survivors scattered; the registry struck the crew's charter.")
+            except Exception:
+                pass
+        elif _pc.get("wounded"):
+            logger.info(f"Butterfly: {', '.join(_pc['wounded'])} of '{party_name}' wounded during '{mission.get('title', '')}'")
+    except Exception as _pce:
+        logger.debug(f"party casualty pass skipped: {_pce}")
+
+    try:
+        if "heist" in mtype or "steal" in mtype or "smuggl" in mtype or "theft" in mtype:
+            if success:
+                _adjust_faction_rep(opp, -2); _adjust_faction_rep(faction, +1)
+                if opp and _r.random() < 0.30:
+                    _spawn_followup(mission, "Recovery", "Recover What Was Taken", opp, faction,
+                                    f"{opp} was robbed and wants the score back. Track the crew and recover it before it is fenced.")
+            else:
+                _adjust_faction_rep(faction, -1)
+        elif "defense" in mtype or "defend" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +2)
+            else:
+                _adjust_faction_rep(faction, -2); _adjust_faction_rep(opp, +1)
+                if opp and _r.random() < 0.45:
+                    _spawn_followup(mission, "Assault", "Press the Advantage", opp, faction,
+                                    f"{faction}'s defense buckled; {opp} moves to seize the ground they lost.")
+        elif "sabotage" in mtype:
+            if success:
+                _adjust_faction_rep(opp, -2)
+                if opp and _r.random() < 0.35:
+                    _spawn_followup(mission, "Investigation", "Who Sabotaged Us", opp, faction,
+                                    f"Something of {opp}'s was sabotaged. Find who did it -- the trail may lead back to {faction}.")
+        elif "investigation" in mtype or "investigate" in mtype or "mystery" in mtype:
+            if success and _r.random() < 0.35:
+                _spawn_followup(mission, "Assassination", "Silence the Culprit", faction, opp,
+                                f"The investigation named a culprit. {faction or 'The client'} wants the loose end removed quietly.")
+        elif "negotiation" in mtype or "negotiate" in mtype or "diplomacy" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1); _adjust_faction_rep(opp, +1)
+            else:
+                _adjust_faction_rep(opp, -1)
+                if opp and _r.random() < 0.45:
+                    _spawn_followup(mission, "Defense", "When Talks Failed", faction, opp,
+                                    f"Negotiations between {faction} and {opp} collapsed. It came to force.")
+        elif "infestation" in mtype:
+            if not success and _r.random() < 0.45:
+                _spawn_followup(mission, "Infestation", "The Nest Spread", faction, opp,
+                                "The infestation was not contained and has spread. Clear it before it roots deeper.")
+        elif "ambush" in mtype:
+            if success:
+                _adjust_faction_rep(opp, -2); _adjust_faction_rep(faction, +1)
+                _district_wealth(mission, -2, f"ambush bled trade on the route ({faction} vs {opp})")
+                _battlefield_casualty(opp, "an ambush")
+                if opp and _r.random() < 0.35:
+                    _spawn_followup(mission, "Ambush", "Return the Favor on the Road", opp, faction,
+                                    f"{opp} was bled in an ambush and now knows the road. They lie in wait to repay {faction} in kind.")
+            else:
+                _adjust_faction_rep(faction, -2); _adjust_faction_rep(opp, +1)
+                _battlefield_casualty(faction, "a failed ambush")
+                if opp and _r.random() < 0.30:
+                    _spawn_followup(mission, "Ambush", "Caught in the Open", opp, faction,
+                                    f"{faction}'s ambush failed and gave away the route. {opp} presses the advantage on the same ground.")
+        elif "assault" in mtype:
+            if success:
+                _adjust_faction_rep(opp, -3); _adjust_faction_rep(faction, +1)
+                _district_wealth(mission, +2, f"{faction} seized contested ground from {opp}")
+                _battlefield_casualty(opp, "an assault on their position")
+                if opp and _r.random() < 0.45:
+                    _spawn_followup(mission, "Assault", "Retake the Ground", opp, faction,
+                                    f"{opp} lost ground to {faction}'s assault and masses to take it back before the hold sets in.")
+            else:
+                _adjust_faction_rep(faction, -2); _adjust_faction_rep(opp, +1)
+                _battlefield_casualty(faction, "a repelled assault")
+                if opp and _r.random() < 0.35:
+                    _spawn_followup(mission, "Defense", "Hold After the Failed Storm", faction, opp,
+                                    f"{faction}'s assault broke against {opp}. Now {opp} counterpushes and the line must hold.")
+        elif "battle" in mtype:
+            _district_wealth(mission, -3, "open battle ravaged the district")
+            if success:
+                _adjust_faction_rep(faction, +2); _adjust_faction_rep(opp, -2)
+                _battlefield_casualty(opp, "open battle")
+                if _r.random() < 0.30:
+                    _spawn_followup(mission, "Recovery", "Clear the Field", faction, opp,
+                                    "The battle is won but the field is strewn with wounded and dropped gear. Recover what -- and who -- can still be saved.")
+            else:
+                _adjust_faction_rep(faction, -3); _adjust_faction_rep(opp, +2)
+                _battlefield_casualty(faction, "open battle")
+                if opp and _r.random() < 0.30:
+                    _spawn_followup(mission, "Ambush", "Rout the Survivors", opp, faction,
+                                    f"{faction} lost the battle. {opp} hunts the scattered survivors before they can regroup.")
+        elif "gather" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1)
+                _district_wealth(mission, +2, f"{faction} brought gathered supply to market")
+            else:
+                _adjust_faction_rep(faction, -1)
+                _district_wealth(mission, -2, "the haul failed and stock ran short")
+                if _r.random() < 0.25:
+                    _spawn_followup(mission, "Escort", "Protect the Last Shipment", faction, opp,
+                                    f"With the gather failed, what stock remains is precious. {faction} needs it moved under guard before it is lost too.")
+        elif "recover" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1)
+                if opp:
+                    _adjust_faction_rep(opp, -1)
+                if opp and _r.random() < 0.30:
+                    _spawn_followup(mission, "Heist", "Snatch It Back", opp, faction,
+                                    f"What {faction} recovered, {opp} means to steal again before it is locked away. They are already casing the handoff.")
+            else:
+                _adjust_faction_rep(faction, -1)
+                if opp:
+                    _adjust_faction_rep(opp, +1)
+        elif "puzzle" in mtype:
+            if success and _r.random() < 0.35:
+                _spawn_followup(mission, "Recovery", "Behind the Open Seal", faction, opp,
+                                f"The mechanism yielded. Whatever it guarded is now reachable -- but not for long. {faction or 'The client'} wants it secured.")
+            elif not success:
+                _adjust_faction_rep(faction, -1)
+        elif "discover" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1)
+                if _r.random() < 0.35:
+                    _spawn_followup(mission, "Recovery", "Claim the Discovery", faction, opp,
+                                    f"What {faction} uncovered will not stay unclaimed. Secure it before a rival reaches it first.")
+            else:
+                if opp and _r.random() < 0.20:
+                    _spawn_followup(mission, "Discovery", "A Rival Got There First", opp, faction,
+                                    f"{faction} came up empty -- and word says {opp} is already closing on the same find.")
+        elif "explor" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1)
+                if _r.random() < 0.30:
+                    _spawn_followup(mission, "Discovery", "Beyond the Charted Way", faction, opp,
+                                    f"{faction} charted the route. Now something at the far end of it is worth going back for.")
+            else:
+                _adjust_faction_rep(faction, -1)
+                if _r.random() < 0.25:
+                    _spawn_followup(mission, "Ambush", "Something Followed Them Back", opp or faction, faction,
+                                    f"The expedition stirred up more than it mapped, and it tailed {faction} home.")
+        elif "contact" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1)
+                if opp:
+                    _adjust_faction_rep(opp, +1)
+                if opp and _r.random() < 0.30:
+                    _spawn_followup(mission, "Negotiation", "Seal the Accord", faction, opp,
+                                    f"First contact between {faction} and {opp} went well. Now someone has to sit at the table and make it formal.")
+            else:
+                if opp:
+                    _adjust_faction_rep(opp, -2)
+                if opp and _r.random() < 0.40:
+                    _spawn_followup(mission, "Defense", "When Contact Turned Cold", faction, opp,
+                                    f"First contact with {opp} soured into open hostility. {faction} braces for what comes next.")
+        elif "escort" in mtype or "rescue" in mtype:
+            _adjust_faction_rep(faction, +1 if success else -1)
+        elif "delivery" in mtype or "deliver" in mtype:
+            if success:
+                _adjust_faction_rep(faction, +1)
+            else:
+                _adjust_faction_rep(faction, -1)
+                if _r.random() < 0.25:
+                    _spawn_followup(mission, "Recovery", "The Delivery Never Arrived", faction, opp,
+                                    f"{faction}'s shipment vanished en route. Trace it and recover the cargo before it surfaces on someone else's books.")
+        elif "political" in mtype:
+            _adjust_faction_rep(faction, +1 if success else -1)
+            if opp:
+                _adjust_faction_rep(opp, -1 if success else +1)
+    except Exception as e:
+        logger.debug(f"mission consequences skipped: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -3586,7 +4830,7 @@ async def post_mission(channel) -> None:
 
     recent = _load_missions()
     logger.info(f"📋 [GEN] Building mission prompt ({len(recent)} recent missions in context) ...")
-    prompt = _build_mission_prompt(recent)
+    prompt, rotation_faction = _build_mission_prompt(recent)
     logger.info(f"📋 [GEN] Prompt ready ({len(prompt.split())}w) — calling LLM ...")
     text = await _generate(prompt)
     if not text:
@@ -3595,6 +4839,15 @@ async def post_mission(channel) -> None:
 
     logger.info(f"📋 [GEN] LLM returned {len(text.split())}w — parsing mission ...")
     mission = _parse_mission(text)
+    _bake_assassination_target(mission)  # bake target NPC before the embed (leaders -> difficulty 10)
+    _bake_strange_occurrence_subject(mission)  # tie an illegal return + hint at it in the card
+    parsed_faction = _normalise_rotation_faction(mission.get("faction", ""))
+    if parsed_faction != rotation_faction:
+        logger.warning(
+            f"📋 [GEN] Faction override: model returned '{mission.get('faction', '?')}', "
+            f"rotation requires '{rotation_faction}'"
+        )
+        mission["faction"] = rotation_faction
     expires_dt = datetime.fromisoformat(mission["expires_at"])
     days_left = (expires_dt - datetime.utcnow()).days
 
@@ -3694,13 +4947,13 @@ DM BRIEF — write the mission from this seed:
 
 REQUIRED FORMAT — output exactly this structure, nothing else:
 
-**[FACTION NAME] — MISSION TITLE**
-*Type: {mission_type} | Tier: [tier label] | Expires: TBD | Reward: [X EC + optional Kharma]*
+**FACTION NAME — MISSION TITLE**
+*Type: {mission_type} | Difficulty: [1-10] | Expires: TBD | Reward: [X EC + optional Kharma]*
 *Opposes: [faction name, or "None"]*
 
 [1-2 brief surface-level sentences describing the public job. No hidden truths.]
 
-*Contact: [NPC name from the list above], [location] — [one detail: what they lose if this fails]*
+*Contact:[NPC name from the list above], [location] — [one detail: what they lose if this fails]*
 
 TITLE RULES:
 - Maximum 6 words. Must contain at least one proper noun (district, NPC name, faction, object).
@@ -3780,7 +5033,7 @@ async def check_personal_rescissions(channel, client=None) -> None:
             continue
         if not mission.get("personal_for"):
             continue
-        if mission.get("claimed") or mission.get("npc_claimed"):
+        if mission.get("claimed") or mission.get("npc_claimed") or mission.get("pc_sim_claimed"):
             continue
 
         # Check age
@@ -3851,6 +5104,14 @@ async def check_expirations(channel, client=None) -> None:
     now = datetime.utcnow()
     updated = False
 
+    # Cap NOTICED expirations per pass (each costs an LLM call + channel post +
+    # DM). The silent age-sweep below stays uncapped — it posts nothing.
+    try:
+        _max_notices = int(os.getenv("MISSION_EXPIRY_NOTICES_PER_PASS", "5"))
+    except Exception:
+        _max_notices = 5
+    _noticed_this_pass = 0
+
     for mission in missions:
         if mission.get("resolved"):
             continue
@@ -3890,6 +5151,9 @@ async def check_expirations(channel, client=None) -> None:
             continue  # no expires_at — age sweep handles it above
 
         if now >= expires_at:
+            if _noticed_this_pass >= _max_notices:
+                continue  # cap reached — remaining expirations notice on later passes
+            _noticed_this_pass += 1
             from src.faction_reputation import on_mission_expired, format_rep_change
             faction = mission.get("faction", "")
 
@@ -3919,7 +5183,7 @@ async def check_expirations(channel, client=None) -> None:
                 await _dm_notify(
                     client,
                     f"❌ Mission Expired — {mission['title']}",
-                    f"**Faction:** {faction} | **Tier:** {tier}\n"
+                    f"**Faction:** {faction} | **Difficulty:** {_diff_word(mission)}\n"
                     f"*No one took this contract in time.*"
                     f"{rep_line}\n\n"
                     f"{mission.get('body', '').strip()}"
@@ -3927,6 +5191,209 @@ async def check_expirations(channel, client=None) -> None:
 
     if updated:
         _save_missions(missions)
+
+
+# ---------------------------------------------------------------------------
+# Sub-contracted Guild Missions
+# ---------------------------------------------------------------------------
+
+# Faction standing tiers that count as "low" — difficulty 1-2 offered
+_LOW_STANDING_TIERS = {"hostile", "disliked", "unfriendly", "unknown"}
+
+# Tier string → numeric difficulty range for subcontracts
+def _subcontract_difficulty(faction_tier: str) -> int:
+    """
+    Return a difficulty for a sub-contracted mission based on faction standing.
+
+    Low standing  (Hostile / Disliked)  → 1-2   (routine, no trust required)
+    Normal standing (Neutral+)          → 6-9   (real work, faction is watching)
+    """
+    if (faction_tier or "").lower() in _LOW_STANDING_TIERS:
+        return random.randint(1, 2)
+    return random.randint(6, 9)
+
+
+def _subcontract_tier_label(difficulty: int) -> str:
+    if difficulty <= 2:
+        return "local"
+    if difficulty <= 4:
+        return "patrol"
+    if difficulty <= 6:
+        return "standard"
+    if difficulty <= 8:
+        return "major"
+    return "high-stakes"
+
+
+async def _generate_subcontract_body(
+    guild: str,
+    faction: str,
+    affiliation_strength: str,
+    affiliation_notes: str,
+    difficulty: int,
+) -> dict:
+    """Ask LLM to generate a sub-contracted mission briefing."""
+    diff_label = _DIFF_SHORT.get(difficulty, "standard")
+    prompt = f"""You are writing a mission posting for the Tower of Last Chance mission board.
+
+CONTEXT
+A guild is sub-contracting work to the party on behalf of one of their faction clients.
+The party never deals with the faction directly — the guild is the face of the contract.
+
+Guild posting: {guild}
+Underlying client faction: {faction}
+Relationship: {affiliation_strength} client — {affiliation_notes}
+Difficulty: {difficulty}/10 ({diff_label})
+
+RULES
+- The mission title must NOT mention the underlying faction by name (the guild is the visible face)
+- The body should hint at who the real client is through the work itself, not a direct statement
+- Tone: professional guild notice, not dramatic prose
+- The work should feel like something a {affiliation_strength} client would actually sub-contract out
+- Difficulty {difficulty} means: {"routine, low-stakes, no special skills required" if difficulty <= 2 else "serious contracted work requiring proven adventurers"}
+
+Return ONLY this format with no extra text:
+TITLE: <mission title, max 8 words>
+TYPE: <escort|recovery|investigation|patrol|gathering|delivery|sabotage|negotiation|defense>
+REWARD: <EC amount as number only, e.g. 450 EC>
+CONTACT: <guild contact name and location, one line>
+BODY: <2-3 sentence mission description, no faction names, hints at real client through the work>
+"""
+    try:
+        from src.ollama_queue import call_ollama
+        data = await call_ollama(
+            {
+                "model": os.getenv("OLLAMA_FAST_MODEL", os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")),
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "options": {"num_predict": 300, "num_ctx": 2048, "temperature": 0.8, "think": False},
+            },
+            timeout=45,
+            caller="subcontract_mission",
+        )
+        text = ((data.get("message") or {}).get("content") or "").strip()
+    except Exception as e:
+        logger.warning(f"📋 Subcontract LLM failed: {e}")
+        return {}
+
+    result = {}
+    for line in text.splitlines():
+        if ":" in line:
+            key, _, val = line.partition(":")
+            result[key.strip().upper()] = val.strip()
+
+    if not result.get("TITLE") or not result.get("BODY"):
+        return {}
+    return result
+
+
+async def post_subcontract_mission(channel) -> bool:
+    """
+    Generate and post one sub-contracted guild mission to the board.
+
+    Picks a random guild-faction client affiliation, checks faction standing
+    to set difficulty (6-9 normal, 1-2 if standing is low), generates the
+    mission body via LLM, posts to Discord, and saves to DB.
+
+    Returns True if a mission was posted.
+    """
+    from src.ollama_busy import is_available, get_busy_reason
+    if not is_available():
+        logger.info("📋 [SUB] Ollama busy — skipping subcontract post")
+        return False
+
+    active = _count_active_normal()
+    if active >= MAX_ACTIVE_NORMAL:
+        logger.info(f"📋 [SUB] Board cap reached ({active}/{MAX_ACTIVE_NORMAL}) — skipping subcontract post")
+        return False
+
+    # Pick a random client affiliation
+    affiliations = raw_query(
+        "SELECT fa.guild_name, fa.faction_name, fa.strength, fa.notes, "
+        "       fr.tier AS faction_tier "
+        "FROM faction_affiliations fa "
+        "LEFT JOIN faction_reputation fr ON fr.faction_name = fa.faction_name "
+        "WHERE fa.affiliation_type = 'client' AND fa.guild_name IS NOT NULL "
+        "ORDER BY RAND() LIMIT 10"
+    ) or []
+
+    if not affiliations:
+        logger.warning("📋 [SUB] No client affiliations found in DB")
+        return False
+
+    aff = random.choice(affiliations)
+    guild         = aff["guild_name"]
+    faction       = aff["faction_name"]
+    strength      = aff.get("strength") or aff.get("affiliation_strength") or "secondary"
+    notes         = aff.get("notes") or ""
+    faction_tier  = aff.get("faction_tier") or "Neutral"
+
+    difficulty = _subcontract_difficulty(faction_tier)
+    tier_str   = _subcontract_tier_label(difficulty)
+
+    logger.info(f"📋 [SUB] Generating subcontract: {guild} <- {faction} [{strength}] diff={difficulty}")
+
+    fields = await _generate_subcontract_body(guild, faction, strength, notes, difficulty)
+    if not fields:
+        logger.warning("📋 [SUB] LLM returned empty fields — skipping")
+        return False
+
+    # Reward scaling by difficulty
+    base_reward = {1: 50, 2: 80, 3: 120, 4: 180, 5: 250,
+                   6: 350, 7: 500, 8: 750, 9: 1100, 10: 1800}
+    reward_ec = base_reward.get(difficulty, 300)
+    reward_str = fields.get("REWARD") or f"{reward_ec} EC"
+
+    now = datetime.utcnow()
+    expires_dt = _expiry_for_tier(difficulty)
+
+    mission = {
+        "title":            fields["TITLE"],
+        "body":             fields["BODY"],
+        "public_text":      fields["BODY"],
+        "faction":          guild,
+        "tier":             tier_str,
+        "difficulty":       difficulty,
+        "type":             (fields.get("TYPE") or "standard").lower(),
+        "reward":           reward_str,
+        "contact":          fields.get("CONTACT", ""),
+        "posted_at":        now.isoformat(),
+        "expires_at":       expires_dt.isoformat(),
+        "resolved":         False,
+        # Sub-contract metadata stored in mission_json
+        "contract_type":    "subcontract",
+        "underlying_faction": faction,
+        "affiliation_strength": strength,
+    }
+
+    from src.faction_reputation import get_faction_color, get_faction_tier_label
+    embed_color = get_faction_color(guild) or 0x6B8E6B
+    # Show guild's standing label, with a note about who the real client is
+    tier_label  = get_faction_tier_label(guild) or "😐 Neutral"
+    days_left   = (expires_dt - now).days
+
+    embed = _build_mission_embed(mission, embed_color, tier_label, days_left)
+    # Add a discreet footer note that this is a guild sub-contract
+    embed.add_field(
+        name="Posted via",
+        value=f"{guild} (sub-contracted work)",
+        inline=False,
+    )
+
+    msg = await channel.send(embed=embed)
+    mission["message_id"] = msg.id
+    _add_mission(mission)
+
+    try:
+        await msg.add_reaction(EMOJI_CLAIM)
+    except Exception:
+        pass
+
+    logger.info(
+        f"📋 [SUB] Posted: '{mission['title']}' | guild={guild} | "
+        f"client={faction} [{faction_tier}] | diff={difficulty} | expires={days_left}d"
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------

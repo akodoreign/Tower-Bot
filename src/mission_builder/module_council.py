@@ -12,6 +12,7 @@ Set MODULE_USE_COUNCIL=true to enable. Falls back to single-pass on any failure.
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import asyncio
 import json
@@ -59,6 +60,19 @@ def _info(msg: str) -> None:
 # Internal Ollama helper with timing
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output).
+    Only raises; capped at 32k. Local to this module by the no-shared-helpers
+    rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _call(system: str, user: str, tokens: int = 3200, temp: float = 0.82, label: str = "") -> str:
     t0 = _time.monotonic()
     try:
@@ -70,14 +84,14 @@ async def _call(system: str, user: str, tokens: int = 3200, temp: float = 0.82, 
             return ""
 
         async with httpx.AsyncClient(timeout=300.0) as c:
-            r = await c.post(OLLAMA_URL, json={
+            r = await text_post(c, OLLAMA_URL, json={
                 "model":    OLLAMA_MODEL,
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user",   "content": user},
                 ],
                 "stream":  False,
-                "options": {"temperature": temp, "num_predict": tokens},
+                "options": {"temperature": temp, "num_predict": tokens, "num_ctx": _fit_ctx(system + user, tokens)},
             })
             r.raise_for_status()
             result = (r.json().get("message") or {}).get("content", "").strip()

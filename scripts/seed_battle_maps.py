@@ -1,23 +1,20 @@
 """
-seed_battle_maps.py — Generate and track reusable VTT battle maps for every
-gazetteer district.
+seed_battle_maps.py — DEPRECATED AI-generation path for VTT battle maps.
 
-For each district generates three standard map types:
+IMPORTANT: This script manages the OLD `battle_maps` DB table (AI-generated maps,
+one slot per district+map_type). Production mission pipelines now use
+`battle_maps_library` (downloaded r/battlemaps images) via src/battle_map_library.py.
+
+Do NOT update this script expecting it to affect module map delivery.
+Use scripts/download_battlemaps.py + scripts/analyze_battle_maps.py for the live path.
+
+Legacy: For each district generates three standard map types:
   street     — outdoor street / plaza encounter (always)
   sewer      — underground tunnel / drainage encounter (always)
   <interior> — district-appropriate interior type (office, guild, temple, etc.)
 
-Plus optional extras based on district character (warehouse, arena, rooftop, etc.).
-
-Maps stored to:
-  campaign_docs/battle_maps/<district_slug>/<map_type>.png
-
-Tracked in DB table `battle_maps` (auto-created on first run).
-
-DDB VTT upload is stubbed — run scripts/probe_ddb_vtt.py after maps are generated
-to discover the /games API endpoint, then fill in _upload_to_ddb_vtt().
-
-Designed to run overnight: safe to re-run (skips already-generated files).
+Tracked in DB table `battle_maps` (NOT `battle_maps_library`).
+DDB VTT upload is stubbed.
 
 Usage:
   python scripts/seed_battle_maps.py                         # all pending maps
@@ -623,8 +620,8 @@ def _db_mark_uploaded(district_slug: str, map_type: str, asset_id: str, asset_ur
         log(f"  [DB] Upload mark failed: {exc}")
 
 
-def _db_get_generated(sources: tuple = ()) -> list[dict]:
-    """Return all generated maps that haven't been uploaded yet."""
+def _db_get_generated() -> list[dict]:
+    """Return AI-generated maps not yet uploaded."""
     try:
         from src.db_api import raw_query
         return raw_query(
@@ -633,6 +630,32 @@ def _db_get_generated(sources: tuple = ()) -> list[dict]:
     except Exception as exc:
         log(f"[DB] Query failed: {exc}")
         return []
+
+
+def _db_get_library_pending() -> list[dict]:
+    """Return downloaded library maps not yet uploaded to VTT."""
+    try:
+        from src.db_api import raw_query
+        return raw_query(
+            "SELECT id, file_path, map_type, reddit_score, reddit_title "
+            "FROM battle_maps_library "
+            "WHERE file_path IS NOT NULL AND vtt_uploaded_at IS NULL "
+            "ORDER BY id"
+        ) or []
+    except Exception as exc:
+        log(f"[DB] Library query failed: {exc}")
+        return []
+
+
+def _db_mark_library_uploaded(map_id: int, vtt_name: str, asset_id: str, asset_url: str) -> None:
+    try:
+        from src.db_api import raw_execute
+        raw_execute(
+            "UPDATE battle_maps_library SET vtt_asset_name=%s, vtt_asset_id=%s, vtt_asset_url=%s, vtt_uploaded_at=NOW() WHERE id=%s",
+            (vtt_name, asset_id, asset_url, map_id),
+        )
+    except Exception as exc:
+        log(f"  [DB] Library upload mark failed: {exc}")
 
 
 def _db_upsert_district(district: str, district_slug: str) -> None:
@@ -649,27 +672,174 @@ def _db_upsert_district(district: str, district_slug: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# DDB VTT upload — STUB
+# DDB VTT upload
 # ---------------------------------------------------------------------------
 
-async def _upload_to_ddb_vtt(map_path: Path, district: str, map_type: str) -> Optional[str]:
+_DDB_GAME_ID     = os.getenv("DDB_GAME_ID", "6923222")
+_DDB_USER_ID     = "123889713"
+_DDB_COBALT_URL  = "https://auth-service.dndbeyond.com/v1/cobalt-token"
+_DDB_GAME_URL    = f"https://www.dndbeyond.com/games/{_DDB_GAME_ID}"
+_DDB_S3_BUCKET   = "h7ktnb-dndbeyond-feywild-maps-temp-live"
+_DDB_S3_URL      = f"https://{_DDB_S3_BUCKET}.s3.amazonaws.com/"
+# Next.js Server Action hash for map upload — update if DDB redeploys and uploads break
+# Confirmed via CDP probe 2026-05-20: body [true,"6923222",123889713] → this hash → presigned S3 fields
+_DDB_ACTION_HASH = "70be8a5bf79ce7e9f33c3fca47aad1a3688b174bbe"
+
+_DDB_BROWSER_UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+    "Origin":     "https://www.dndbeyond.com",
+    "Referer":    f"https://www.dndbeyond.com/games/{_DDB_GAME_ID}",
+}
+
+
+def _ddb_session() -> str:
+    return os.getenv("DDB_COBALT_SESSION", "")
+
+
+async def _get_cobalt_token() -> str:
+    """Fetch a fresh cobalt JWT (5 min TTL) using the long-lived CobaltSession cookie."""
+    session = _ddb_session()
+    if not session:
+        log("  [DDB] DDB_COBALT_SESSION not set in .env")
+        return ""
+    try:
+        async with httpx.AsyncClient(
+            headers={**_DDB_BROWSER_UA, "Cookie": f"CobaltSession={session}"},
+            timeout=15.0, follow_redirects=True,
+        ) as c:
+            r = await c.get(_DDB_COBALT_URL)
+            r.raise_for_status()
+            data = r.json()
+            return data.get("token") or data.get("cobaltToken") or r.cookies.get("cobalt-token", "")
+    except Exception as e:
+        log(f"  [DDB] cobalt-token failed: {e}")
+        return ""
+
+
+async def _get_action_hash() -> str:
     """
-    Upload a battle map to DDB VTT (media.dndbeyond.com/games) as a campaign asset.
-
-    STATUS: Not yet implemented. The DDB VTT uses a Next.js SPA at
-    media.dndbeyond.com/games — the upload API is not publicly documented.
-
-    HOW TO DISCOVER THE ENDPOINT:
-    1. Run scripts/probe_ddb_vtt.py to capture network traffic
-    2. In Chrome, navigate to your DDB campaign → Maps → Upload Map
-    3. The probe script will log the API calls made (likely a multipart POST
-       or S3 presigned URL upload)
-    4. Fill in this function with the discovered endpoint + form fields
-
-    Returns the asset URL string or None.
+    Fetch the current Server Action hash from the DDB games page JS bundle.
+    The hash changes on every DDB deployment. Falls back to the hardcoded value.
     """
-    log(f"  [DDB VTT] Upload not yet implemented — map saved locally: {map_path.name}")
-    return None
+    try:
+        async with httpx.AsyncClient(headers=_DDB_BROWSER_UA, timeout=15.0, follow_redirects=True) as c:
+            r = await c.get(_DDB_GAME_URL)
+            text = r.text
+        import re as _re
+        # Next.js embeds action IDs as 40-char hex strings in the RSC payload
+        matches = _re.findall(r'"([0-9a-f]{40})"', text)
+        # The upload action hash appears near "upload" or "map" context
+        for i, m in enumerate(matches):
+            ctx = text[text.find(m)-100:text.find(m)+50]
+            if any(w in ctx.lower() for w in ["upload", "map", "presign"]):
+                log(f"  [DDB] Found action hash: {m}")
+                return m
+        # Fall back to stored hash
+        return _DDB_ACTION_HASH
+    except Exception:
+        return _DDB_ACTION_HASH
+
+
+async def _get_presigned_fields(cobalt_token: str) -> Optional[dict]:
+    """Call the DDB Server Action to get presigned S3 upload fields."""
+    from urllib.parse import quote
+    session = _ddb_session()
+    cookies = f"CobaltSession={session}; cobalt-token={cobalt_token}"
+    payload = f'[true,"{_DDB_GAME_ID}",{_DDB_USER_ID}]'
+
+    # URL-encode the router state tree exactly as the browser sends it
+    rstate_raw = (
+        f'["",{{"children":[["campaignId","{_DDB_GAME_ID}","d",null],'
+        f'{{"children":["__PAGE__",{{}},null,null,0]}},'
+        f'null,null,0]}},null,null,16]'
+    )
+    rstate = quote(rstate_raw, safe="")
+
+    action_hash = await _get_action_hash()
+
+    try:
+        async with httpx.AsyncClient(
+            headers={
+                **_DDB_BROWSER_UA,
+                "Content-Type":           "text/plain;charset=UTF-8",
+                "Accept":                 "text/x-component",
+                "next-action":            action_hash,
+                "next-router-state-tree": rstate,
+                "Cookie":                 cookies,
+            },
+            timeout=30.0, follow_redirects=True,
+        ) as c:
+            r = await c.post(_DDB_GAME_URL, content=payload.encode())
+            if r.status_code != 200:
+                log(f"  [DDB] Server Action returned {r.status_code}: {r.text[:300]}")
+                return None
+
+        import re as _re
+        # Find the presigned S3 fields object in the RSC wire response
+        match = _re.search(r'\{[^{}]*"bucket"\s*:\s*"[^"]+"[^{}]*\}', r.text, _re.DOTALL)
+        if not match:
+            log(f"  [DDB] presigned fields not in response (hash={action_hash[:8]}..., {len(r.text)} bytes)")
+            log(f"  [DDB] Response sample: {r.text[:400]}")
+            return None
+        return json.loads(match.group())
+    except Exception as e:
+        log(f"  [DDB] presigned fields failed: {e}")
+        return None
+
+
+async def _s3_post_upload(map_path: Path, vtt_name: str, fields: dict) -> bool:
+    """POST the image to S3 with the presigned form fields."""
+    ct = "image/jpeg" if map_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+    form = {
+        "Content-Type":          ct,
+        "bucket":                fields.get("bucket", _DDB_S3_BUCKET),
+        "X-Amz-Algorithm":       fields.get("X-Amz-Algorithm", fields.get("algorithm", "")),
+        "X-Amz-Credential":      fields.get("X-Amz-Credential", fields.get("credential", "")),
+        "X-Amz-Date":            fields.get("X-Amz-Date", fields.get("date", "")),
+        "X-Amz-Security-Token":  fields.get("X-Amz-Security-Token", fields.get("security_token", "")),
+        "key":                   fields.get("key", ""),
+        "Policy":                fields.get("Policy", fields.get("policy", "")),
+        "X-Amz-Signature":       fields.get("X-Amz-Signature", fields.get("signature", "")),
+    }
+    form = {k: v for k, v in form.items() if v}
+    safe_name = vtt_name.replace(" ", "_").replace("#", "No") + map_path.suffix
+    try:
+        img = map_path.read_bytes()
+        async with httpx.AsyncClient(timeout=120.0) as c:
+            r = await c.post(_DDB_S3_URL, data=form, files={"file": (safe_name, img, ct)})
+            if r.status_code in {200, 204}:
+                return True
+            log(f"  [DDB] S3 returned {r.status_code}: {r.text[:200]}")
+            return False
+    except Exception as e:
+        log(f"  [DDB] S3 POST failed: {e}")
+        return False
+
+
+async def _upload_to_ddb_vtt(map_path: Path, vtt_name: str) -> Optional[str]:
+    """
+    Upload a map to DDB VTT, naming it vtt_name (e.g. "Map #42").
+
+    Flow:
+      1. Fetch fresh cobalt token via DDB_COBALT_SESSION cookie
+      2. POST /games/{id} Server Action → presigned S3 form fields
+      3. POST to S3 with presigned fields + file
+
+    Requires DDB_COBALT_SESSION in .env (long-lived, ~6 months).
+    _DDB_ACTION_HASH may need updating if DDB redeploys.
+    """
+    cobalt = await _get_cobalt_token()
+    if not cobalt:
+        return None
+    fields = await _get_presigned_fields(cobalt)
+    if not fields:
+        return None
+    s3_key = fields.get("key", "")
+    if not await _s3_post_upload(map_path, vtt_name, fields):
+        return None
+    asset_url = f"https://h7ktnb-dndbeyond-feywild-maps-live.s3.us-east-1.amazonaws.com/user/{_DDB_USER_ID}/maps/{s3_key}"
+    log(f"  [DDB] OK '{vtt_name}' key={s3_key}")
+    return asset_url
 
 
 # ---------------------------------------------------------------------------
@@ -756,17 +926,20 @@ async def run_generation_pass(
 
 
 async def run_upload_pass(
-    district_filter: str = "",
     dry_run: bool = False,
 ) -> tuple[int, int]:
-    """Upload generated maps to DDB VTT."""
-    pending = _db_get_generated()
-    if district_filter:
-        pending = [r for r in pending if district_filter.lower() in (r.get("district_slug") or "").replace("_"," ")]
+    """
+    Upload pending downloaded maps to DDB VTT, named "Map #ID".
+
+    Maps are in: campaign_docs/battle_maps/_downloaded/<type>/
+    VTT name format: Map #42
+    """
+    pending = _db_get_library_pending()
 
     log(f"\n{'='*60}")
     mode = "DRY RUN - " if dry_run else ""
     log(f"  {mode}DDB VTT Upload  ({len(pending)} pending)")
+    log(f"  Location: campaign_docs/battle_maps/_downloaded/<type>/")
     log(f"{'='*60}")
 
     if not pending:
@@ -775,14 +948,15 @@ async def run_upload_pass(
 
     ok = fail = 0
     for i, row in enumerate(pending, 1):
-        slug  = row["district_slug"]
-        mtype = row["map_type"]
-        path  = Path(row["file_path"])
-        district = row.get("district", slug.replace("_"," ").title())
-        log(f"[{i:03d}/{len(pending)}] {district} / {mtype}")
+        map_id   = row["id"]
+        vtt_name = f"Map #{map_id}"
+        path     = Path(row["file_path"])
+        mtype    = row["map_type"]
+        score    = row.get("reddit_score", 0)
+        log(f"[{i:04d}/{len(pending)}] {vtt_name}  [{mtype}]  score={score}  {path.name}")
 
         if dry_run:
-            log("  DRY RUN: would upload to DDB VTT")
+            log(f"  DRY RUN: would upload as '{vtt_name}'")
             ok += 1
             continue
 
@@ -791,9 +965,9 @@ async def run_upload_pass(
             fail += 1
             continue
 
-        asset_url = await _upload_to_ddb_vtt(path, district, mtype)
+        asset_url = await _upload_to_ddb_vtt(path, vtt_name)
         if asset_url:
-            _db_mark_uploaded(slug, mtype, "", asset_url)
+            _db_mark_library_uploaded(map_id, vtt_name, "", asset_url)
             log(f"  OK -> {asset_url}")
             ok += 1
         else:
@@ -869,10 +1043,7 @@ async def main(argv: list[str] | None = None) -> None:
             dry_run=args.dry_run,
         )
 
-    await run_upload_pass(
-        district_filter=args.district,
-        dry_run=args.dry_run,
-    )
+    await run_upload_pass(dry_run=args.dry_run)
 
     log("\nAll done.")
 

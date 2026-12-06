@@ -240,6 +240,14 @@ class BaseAgent(ABC):
 
         num_ctx  = int(os.getenv("OLLAMA_AGENT_CTX", os.getenv("OLLAMA_NUM_CTX", "8192")))
         num_pred = max_tokens or self.config.max_tokens
+        # The env value is a FLOOR: raise (never lower) the window when the
+        # conversation outgrows it -- an oversized prompt is silently truncated
+        # by Ollama and the reply degrades to near-empty. Board mission prompts
+        # already run ~4.6k tokens and grow with the world.
+        _chars = sum(len(m.get("content", "")) for m in messages)
+        _needed = _chars // 4 + num_pred + 768
+        if _needed > num_ctx:
+            num_ctx = next((c for c in (12288, 16384, 24576, 32768) if c >= _needed), 32768)
         think_enabled = os.getenv("OLLAMA_AGENT_THINK", "false").lower() in ("1", "true", "yes", "on")
         options = {
             "temperature": temperature or self.config.temperature,
@@ -261,8 +269,8 @@ class BaseAgent(ABC):
 
         url = f"{self.config.base_url.rstrip('/')}/api/chat"
 
-        from src.ollama_queue import _lock as _ollama_lock
         from src.ollama_busy import is_available, get_busy_reason
+        from src.gpu_queue import text_post
 
         agent_name = self.__class__.__name__
         prompt_words = sum(len(m.get("content", "").split()) for m in messages)
@@ -298,8 +306,8 @@ class BaseAgent(ABC):
                     logger.info(f"🤖 [{agent_name}] retry {attempt}/{self.config.max_retries} ...")
                 logger.info(f"🤖 [{agent_name}] → sending to {url} (waiting for response...)")
                 _t0 = time.monotonic()
-                async with _ollama_lock:
-                    resp = await client.post(url, json=payload)
+                # text_post waits for this request's turn on the GPU queue
+                resp = await text_post(client, url, json=payload)
                 _elapsed = time.monotonic() - _t0
                 resp.raise_for_status()
                 data = resp.json()
@@ -409,7 +417,7 @@ class BaseAgent(ABC):
 
 async def quick_complete(
     prompt: str,
-    model: str = "qwen3-8b-slim:latest",
+    model: str = "qwen3.6:35b-a3b",
     timeout: float = 90.0,
 ) -> str:
     """
@@ -434,15 +442,14 @@ async def quick_complete(
     num_ctx = int(os.getenv("OLLAMA_AGENT_CTX", os.getenv("OLLAMA_NUM_CTX", "12288")))
 
     try:
-        from src.ollama_queue import _lock as _ollama_lock
+        from src.gpu_queue import text_post
         async with httpx.AsyncClient(timeout=timeout) as client:
-            async with _ollama_lock:
-                resp = await client.post(url, json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "options": {"num_gpu": num_gpu, "num_ctx": num_ctx},
-                })
+            resp = await text_post(client, url, json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "options": {"num_gpu": num_gpu, "num_ctx": num_ctx},
+            })
             resp.raise_for_status()
             data = resp.json()
             if "message" in data:

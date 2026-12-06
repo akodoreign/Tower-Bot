@@ -88,33 +88,52 @@ def _load_listings() -> List[Dict]:
     """Load all listings from database."""
     try:
         rows = raw_query("SELECT * FROM player_listings ORDER BY created_at DESC")
-        listings = []
-        for row in rows:
-            # Try to get full listing from listing_json, fall back to row data
-            listing_data = row.get("listing_json")
-            if listing_data:
-                if isinstance(listing_data, str):
-                    listing = json.loads(listing_data)
-                else:
-                    listing = listing_data
-            else:
-                # Construct from row columns
-                listing = {
-                    "id": f"pl_{row.get('id')}",
-                    "player_id": int(row.get("player_id", 0)) if row.get("player_id") else 0,
-                    "player_name": row.get("player_name", ""),
-                    "item_name": row.get("item_name", ""),
-                    "min_bid": row.get("asking_price", 0),
-                    "current_bid": row.get("asking_price", 0),
-                    "status": row.get("status", "active"),
-                    "listed_at": row.get("created_at").isoformat() if row.get("created_at") else datetime.now().isoformat(),
-                    "expires_at": (row.get("created_at") + timedelta(days=AUCTION_DAYS)).isoformat() if row.get("created_at") else (datetime.now() + timedelta(days=AUCTION_DAYS)).isoformat(),
-                }
-            listings.append(listing)
-        return listings
+        return [_listing_from_row(row) for row in rows]
     except Exception as e:
         logger.error(f"PlayerListings load error: {e}")
         return []
+
+
+def _listing_from_row(row: Dict) -> Dict:
+    """Build a listing dict from a DB row, with DB columns as live truth."""
+    listing_data = row.get("listing_json")
+    if listing_data:
+        if isinstance(listing_data, str):
+            try:
+                listing = json.loads(listing_data)
+            except Exception:
+                listing = {}
+        else:
+            listing = dict(listing_data)
+    else:
+        listing = {}
+
+    created_at = row.get("created_at")
+    listed_at = created_at.isoformat() if created_at else datetime.now().isoformat()
+    expires_at = (
+        (created_at + timedelta(days=AUCTION_DAYS)).isoformat()
+        if created_at else (datetime.now() + timedelta(days=AUCTION_DAYS)).isoformat()
+    )
+    listing.update({
+        "id": f"pl_{row.get('id')}",
+        "player_id": int(row.get("player_id", 0)) if row.get("player_id") else listing.get("player_id", 0),
+        "player_name": row.get("player_name", listing.get("player_name", "")),
+        "item_name": row.get("item_name", listing.get("item_name", "")),
+        "min_bid": listing.get("min_bid", row.get("asking_price", 0)),
+        "current_bid": row.get("asking_price", listing.get("current_bid", 0)),
+        "status": row.get("status", listing.get("status", "active")),
+        "listed_at": listing.get("listed_at", listed_at),
+        "expires_at": listing.get("expires_at", expires_at),
+        "buy_now_price": row.get("buy_now_price") if row.get("buy_now_price") is not None else listing.get("buy_now_price"),
+        "highest_bidder_id": row.get("highest_bidder_id") if row.get("highest_bidder_id") is not None else listing.get("highest_bidder_id"),
+        "highest_bidder_name": row.get("highest_bidder_name") if row.get("highest_bidder_name") is not None else listing.get("highest_bidder_name"),
+        "proxy_max": row.get("proxy_max") if row.get("proxy_max") is not None else listing.get("proxy_max"),
+    })
+    listing.setdefault("description", listing.get("item_name", ""))
+    listing.setdefault("bid_count", 0)
+    listing.setdefault("bid_log", [])
+    listing.setdefault("last_bidder", "")
+    return listing
 
 
 def _save_listing(listing: Dict) -> None:
@@ -157,6 +176,13 @@ def _save_listing(listing: Dict) -> None:
                 "listing_json": listing_json,
             })
             listing["id"] = f"pl_{new_id}"
+            # Write back corrected JSON so the real DB id is stored.
+            # Without this, every future _load_listings() call gets the old
+            # timestamp-based id, fails the id lookup, and inserts a duplicate.
+            raw_execute(
+                "UPDATE player_listings SET listing_json=%s WHERE id=%s",
+                (json.dumps(listing, ensure_ascii=False, default=str), new_id),
+            )
     except Exception as e:
         logger.error(f"PlayerListings save error: {e}")
 
@@ -167,9 +193,89 @@ def _save_listings(listings: List[Dict]) -> None:
         _save_listing(listing)
 
 
+def _prune_completed_listings(max_rows: int = 500, max_age_days: int = 30) -> int:
+    """
+    Delete old completed (sold/unsold/retired) rows to keep the table lean.
+    Keeps whichever limit is stricter — rows older than max_age_days OR
+    anything beyond the newest max_rows completed rows, whichever removes more.
+    Never touches active or pending_dm rows.
+    Returns the number of rows deleted.
+    """
+    try:
+        deleted = 0
+        while True:
+            batch_deleted = raw_execute(
+                """
+                DELETE FROM player_listings
+                WHERE status IN ('sold', 'unsold', 'retired')
+                  AND created_at < DATE_SUB(NOW(), INTERVAL %s DAY)
+                ORDER BY id ASC
+                LIMIT 500
+                """,
+                (max_age_days,),
+            ) or 0
+            deleted += batch_deleted
+            if batch_deleted < 500:
+                break
+
+        count_rows = raw_query(
+            "SELECT COUNT(*) AS n FROM player_listings WHERE status IN ('sold','unsold','retired')"
+        )
+        total = int((count_rows or [{}])[0].get("n") or 0)
+        overflow = max(0, total - max_rows)
+        while overflow > 0:
+            batch_limit = min(500, overflow)
+            batch_deleted = raw_execute(
+                """
+                DELETE FROM player_listings
+                WHERE status IN ('sold', 'unsold', 'retired')
+                ORDER BY id ASC
+                LIMIT %s
+                """,
+                (batch_limit,),
+            ) or 0
+            deleted += batch_deleted
+            if batch_deleted <= 0:
+                break
+            overflow -= batch_deleted
+
+        if deleted:
+            logger.info("🧹 player_listings pruned %d completed rows", deleted)
+        return deleted
+    except Exception as exc:
+        logger.warning("player_listings prune failed: %s", exc)
+        return 0
+
+
 # ---------------------------------------------------------------------------
 # Tick — called every bulletin cycle (from tower_economy.tick_towerbay)
 # ---------------------------------------------------------------------------
+
+def _load_active_listings() -> List[Dict]:
+    """Load only active listings — avoids touching sold/unsold rows on every tick."""
+    try:
+        rows = raw_query("SELECT * FROM player_listings WHERE status='active' ORDER BY created_at DESC")
+        return [_listing_from_row(row) for row in rows]
+    except Exception as e:
+        logger.error(f"PlayerListings load_active error: {e}")
+        return []
+
+
+def _load_active_listing(listing_id: str) -> Optional[Dict]:
+    """Load one active listing by public id such as pl_123."""
+    try:
+        if not listing_id.startswith("pl_"):
+            return None
+        db_id = int(listing_id[3:])
+        rows = raw_query(
+            "SELECT * FROM player_listings WHERE id=%s AND status='active' LIMIT 1",
+            (db_id,),
+        ) or []
+        return _listing_from_row(rows[0]) if rows else None
+    except Exception as e:
+        logger.error(f"PlayerListings load_one error: {e}")
+        return None
+
 
 def tick_player_listings() -> List[Dict]:
     """
@@ -179,13 +285,12 @@ def tick_player_listings() -> List[Dict]:
     - Expired listings: marked sold (normal) or unsold (frozen).
     Returns list of listings that JUST closed this tick (sold or unsold).
     """
-    listings = _load_listings()
+    listings = _load_active_listings()
     now      = datetime.now()
     sold_now = []
+    changed  = []
 
     for item in listings:
-        if item.get("status") != "active":
-            continue
 
         try:
             expires = datetime.fromisoformat(item["expires_at"])
@@ -197,11 +302,11 @@ def tick_player_listings() -> List[Dict]:
         # --- EXPIRED ---
         if now >= expires:
             if frozen:
-                # Frozen = overpriced, no interest — closes unsold
                 item["status"]      = "unsold"
                 item["sold_at"]     = now.isoformat()
                 item["final_price"] = None
                 sold_now.append(item)
+                changed.append(item)
                 logger.info(
                     f"🏪 Player listing unsold (frozen): {item['item_name']} "
                     f"(player: {item['player_name']})"
@@ -209,38 +314,32 @@ def tick_player_listings() -> List[Dict]:
             else:
                 item["status"]  = "sold"
                 item["sold_at"] = now.isoformat()
-                # Final price: current bid + small bump (3-10%)
                 final = int(item["current_bid"] * random.uniform(1.03, 1.10))
                 item["final_price"] = final
                 item["current_bid"] = final
                 sold_now.append(item)
+                changed.append(item)
                 logger.info(
                     f"🏪 Player listing sold: {item['item_name']} "
                     f"→ {final:,} EC (player: {item['player_name']})"
                 )
             continue
 
-        # --- SKIP PHANTOM BIDDING FOR FROZEN LISTINGS ---
         if frozen:
             continue
 
-        # --- HOT PHASE CHECK ---
         days_elapsed = (now - datetime.fromisoformat(item["listed_at"])).days
         in_hot_phase = days_elapsed >= HOT_PHASE_START_DAY
-
-        # Base bid probability
         bid_chance = 0.40 if in_hot_phase else 0.15
 
         if random.random() > bid_chance:
             continue
 
-        # Pick a phantom bidder (never repeat the last one)
         last_bidder = item.get("last_bidder", "")
         pool = [b for b in _PHANTOM_BIDDERS if b != last_bidder]
         bidder = random.choice(pool)
 
         if in_hot_phase:
-            # Hot phase — multiple escalating bids possible on one tick
             bid_rounds = random.choices([1, 2, 3], weights=[0.50, 0.35, 0.15])[0]
             for _ in range(bid_rounds):
                 increment = random.uniform(0.05, 0.18)
@@ -255,7 +354,6 @@ def tick_player_listings() -> List[Dict]:
                 })
                 bidder = bidder2
         else:
-            # Normal phase — single quiet bid
             increment = random.uniform(0.03, 0.09)
             item["current_bid"] = int(item["current_bid"] * (1 + increment))
             item["bid_count"]  += 1
@@ -267,8 +365,10 @@ def tick_player_listings() -> List[Dict]:
             })
 
         item["last_bidder"] = bidder
+        changed.append(item)
 
-    _save_listings(listings)
+    _save_listings(changed)
+    _prune_completed_listings()
     return sold_now
 
 
@@ -289,8 +389,7 @@ def place_bid_on_player_listing(
     """
     from src.tower_economy import _log_bid
 
-    listings = _load_listings()
-    item = next((l for l in listings if l.get("id") == listing_id and l.get("status") == "active"), None)
+    item = _load_active_listing(listing_id)
 
     if not item:
         return {"success": False, "message": "That listing doesn't exist or has already closed.", "outbid_user": None}
@@ -367,8 +466,7 @@ def buy_now_player_listing(listing_id: str, buyer_id: int, buyer_name: str) -> D
     """Instantly purchase a player listing at its buy_now_price."""
     from src.tower_economy import _log_bid
 
-    listings = _load_listings()
-    item = next((l for l in listings if l.get("id") == listing_id and l.get("status") == "active"), None)
+    item = _load_active_listing(listing_id)
 
     if not item:
         return {"success": False, "message": "That listing doesn't exist or has already closed."}
@@ -480,8 +578,7 @@ def _hot_indicator(item: Dict) -> str:
 
 def format_player_listings_embed() -> Optional[discord.Embed]:
     """Returns a Discord embed showing all active player listings, or None if empty."""
-    listings = _load_listings()
-    active   = [l for l in listings if l.get("status") == "active"]
+    active = _load_active_listings()
 
     if not active:
         return None

@@ -12,6 +12,7 @@ All functions are no-ops when Mimir is unavailable.
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
@@ -170,6 +171,13 @@ def _parse_5e_statblock(text: str) -> dict:
     return result
 
 
+# RETIRED 2026-08-15. Stat blocks come from the curated `monsters` table, never
+# from a model. This fabricated ability scores and traits for any creature that
+# was neither db_backed nor in the Mimir catalog -- which is how homebrew filled
+# with generic "soldiers / fighters". enrich_monsters() now substitutes a
+# CR-appropriate curated creature instead, and the last-resort branch ships the
+# pipeline's own computed numbers. Kept unreferenced rather than deleted so the
+# next person sees WHY there is no LLM in this path.
 async def _generate_statblock_llm(name: str, cr: str, creature_type: str, notes: str) -> dict:
     """Ask Ollama for a full D&D 2024 (5.5e) stat block; return parsed field dict."""
     try:
@@ -223,7 +231,7 @@ async def _generate_statblock_llm(name: str, cr: str, creature_type: str, notes:
             return {}
 
         async with httpx.AsyncClient(timeout=45) as client:
-            r = await client.post(_OLLAMA_URL, json={
+            r = await text_post(client, _OLLAMA_URL, json={
                 "model":    _OLLAMA_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream":   False,
@@ -283,6 +291,119 @@ async def create_module(mission: dict, mission_type: str = "") -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# Curated monsters -- our `monsters` table is the authority, never the model
+# ---------------------------------------------------------------------------
+
+def _blocks_to_entries(text: str) -> list[dict]:
+    """Split a curated 'Name. Body text' block into 5etools {name, entries} dicts."""
+    out: list[dict] = []
+    for para in [p.strip() for p in str(text or "").split("\n\n") if p.strip()]:
+        head, sep, body = para.partition(". ")
+        if sep and len(head) <= 60:
+            out.append({"name": head.strip(), "entries": [body.strip()]})
+        else:
+            out.append({"name": "", "entries": [para]})
+    return out
+
+
+def _speed_value(speed: str) -> dict | str:
+    """'30 ft.' -> {'walk': 30}; anything more exotic stays as written."""
+    m = re.match(r"^\s*(\d+)\s*ft\.?\s*$", str(speed or ""))
+    return {"walk": int(m.group(1))} if m else str(speed or "30 ft.")
+
+
+def _curated_monster_data(sb: dict) -> str:
+    """5etools-shaped payload built entirely from a curated `monsters` row.
+
+    Every field here comes from MySQL. Nothing is estimated from CR and nothing
+    is generated -- that is the whole point of this path.
+    """
+    import json as _json
+
+    hp     = sb.get("hp")
+    die    = sb.get("hp_die") or "8"
+    die_n  = sb.get("hp_die_count")
+    data: dict = {
+        "name": sb.get("name"),
+        "size": [str(sb.get("size") or "M")[:1].upper()],
+        "type": sb.get("creature_type") or "humanoid",
+        "cr":   str(sb.get("cr") or "1"),
+        "ac":   [{"ac": sb["ac"]}] if sb.get("ac") else [],
+        "hp":   {"average": hp, "formula": f"{die_n}d{die}" if die_n else ""} if hp else {},
+        "speed": _speed_value(sb.get("speed")),
+    }
+
+    for out_key, in_key in (("str", "str_"), ("dex", "dex"), ("con", "con"),
+                            ("int", "int_"), ("wis", "wis"), ("cha", "cha")):
+        if sb.get(in_key) is not None:
+            data[out_key] = sb[in_key]
+
+    if sb.get("saves"):
+        data["save"] = {k: (f"+{v}" if isinstance(v, int) and v >= 0 else str(v))
+                        for k, v in dict(sb["saves"]).items()}
+    if sb.get("passive_perc") is not None:
+        data["passive"] = sb["passive_perc"]
+    if sb.get("languages"):
+        data["languages"] = [s.strip() for s in str(sb["languages"]).split(",") if s.strip()]
+
+    for out_key, in_key in (("trait", "traits"), ("action", "actions"),
+                            ("reaction", "reactions"), ("bonus", "bonus_actions"),
+                            ("legendary", "legendary_actions"), ("mythic", "mythic_actions"),
+                            ("legendaryGroup", "lair_actions")):
+        entries = _blocks_to_entries(sb.get(in_key))
+        if entries:
+            data[out_key] = entries
+
+    if sb.get("notes"):
+        data["entries"] = [str(sb["notes"])]
+
+    return _json.dumps(data)
+
+
+async def _sync_curated_homebrew(mimir, enemy: dict) -> None:
+    """Mirror a curated monster into Mimir homebrew once, with its real stats.
+
+    Guarded by the `mimir_sync` table (entity_type='monster') so repeated module
+    builds stop stacking duplicate copies of the same creature -- the old path
+    re-created a fresh stub on every single build, which is why the homebrew
+    table filled up with things like 'soldiers / fighters'.
+    """
+    sb   = enemy.get("statblock") or {}
+    name = str(sb.get("name") or enemy.get("name") or "").strip()
+    if not name:
+        return
+
+    try:
+        from src.mimir_sync import _get_sync_row, _upsert_sync, _make_hash
+    except Exception as exc:
+        logger.debug(f"[MIMIR] Curated sync bookkeeping unavailable: {exc}")
+        return
+
+    payload = _curated_monster_data(sb)
+    try:
+        stat_hash = _make_hash({"data": payload})
+        row = _get_sync_row("monster", name)
+        if row and row.get("sync_hash") == stat_hash:
+            return
+    except Exception as exc:
+        logger.debug(f"[MIMIR] Curated sync lookup failed for {name!r}: {exc}")
+        return
+
+    try:
+        hw = await mimir.create_homebrew_monster(
+            name          = name,
+            data_json     = payload,
+            cr            = str(sb.get("cr") or "1"),
+            creature_type = sb.get("creature_type") or "humanoid",
+        )
+        if hw:
+            _upsert_sync("monster", name, str(hw.get("id") or ""), stat_hash)
+            logger.debug(f"[MIMIR] Curated homebrew synced: {name!r} CR {sb.get('cr')}")
+    except Exception as exc:
+        logger.warning(f"[MIMIR] Curated homebrew sync failed for {name!r}: {exc}")
+
+
+# ---------------------------------------------------------------------------
 # Monster enrichment
 # ---------------------------------------------------------------------------
 
@@ -314,6 +435,18 @@ async def enrich_monsters(
         notes = enemy.get("notes", "")
 
         cr_val = _parse_cr(cr)
+
+        # Creatures from our curated `monsters` table are already authoritative:
+        # real 5e stat block, already pushed to DDB, already portrait-enriched.
+        # Register them on the module and stop -- no catalog fuzzy-match (which
+        # used to resolve "Faction Enforcer" to nothing and fall through), no
+        # fabricated homebrew stub, and no LLM-generated stat block.
+        if enemy.get("db_backed") and enemy.get("statblock"):
+            await mimir.add_monster(module_id, name, count=count, notes=notes)
+            await _sync_curated_homebrew(mimir, enemy)
+            enriched.append({**enemy, "catalog_name": name, "catalog_data": None})
+            logger.debug(f"[MIMIR] Curated monster used as-is: {name!r} CR {cr}")
+            continue
 
         # Search by name first; widen if no results
         results = await mimir.search_monsters(
@@ -386,13 +519,36 @@ async def enrich_monsters(
                             _e=_enemy_snap, _c=_ctype_snap, _cr=_cr_snap,
                             _n=_notes_snap, _pb=_prebuilt
                         ):
-                            # Generate full 5.5e stat block for ability scores / traits
-                            sb = await _generate_statblock_llm(_e["name"], _cr, _c, _n)
-                            # Overlay pre-built hp/ac/actions from the pipeline (more accurate)
-                            if sb:
-                                sb.update({k: v for k, v in _pb.items() if v})
-                            else:
-                                sb = _pb
+                            # A one-off creature still gets its own homebrew
+                            # entry -- but its ability scores come from a
+                            # CR-matched creature in the curated `monsters`
+                            # table, never from a model. The LLM used to invent
+                            # them here, which is how homebrew filled with
+                            # generic "soldiers / fighters" that looked
+                            # authoritative and were not.
+                            sb = dict(_pb)
+                            try:
+                                from src.mission_builder.monster_roster import pick_monster_by_cr
+                                _ref = pick_monster_by_cr(
+                                    float(_parse_cr(str(_cr)) or 1.0),
+                                    creature_type=_c or "",
+                                )
+                                if _ref:
+                                    for _k_sb, _k_row in (
+                                        ("str_", "stat_str"), ("dex", "stat_dex"),
+                                        ("con", "stat_con"), ("int_", "stat_int"),
+                                        ("wis", "stat_wis"), ("cha", "stat_cha"),
+                                        ("passive_perc", "passive_perc"),
+                                        ("languages", "languages"),
+                                    ):
+                                        if _ref.get(_k_row):
+                                            sb.setdefault(_k_sb, _ref[_k_row])
+                                    logger.debug(
+                                        f"[MIMIR] {_e['name']!r} ability scores taken from "
+                                        f"curated {_ref.get('name')!r} (CR {_ref.get('cr')})"
+                                    )
+                            except Exception as _ref_err:
+                                logger.debug(f"[MIMIR] curated score lookup failed: {_ref_err}")
                             await _ddb_push(_e, statblock=sb)
                             logger.debug(f"[DDB_HB] Pushed infestation monster: {_e['name']!r} ({_c})")
 
@@ -443,6 +599,40 @@ async def enrich_items(module_id: str, rewards: list[dict]) -> list[dict]:
             enriched.append({**reward, "catalog_name": name, "catalog_data": None})
 
     return enriched
+
+
+async def enrich_mission_loot(module_id: str, mission: dict) -> list[dict]:
+    """
+    Attach the mission's rolled loot to the Mimir module and return enriched
+    reward dicts for render_mimir_section.
+
+    Reads the treasure package that src.treasure.loot_card cached on the
+    mission dict (mission["_loot_pkg"]). Only the slots holding real item
+    names go to the catalog: "magic" (treasure_items magic_item rows) and
+    "mimir" (already a catalog item). Store gadgets, food, and elemental gems
+    are campaign-custom and stay out of the 5e catalog lookup.
+
+    No-op (returns []) when there is no package, no lootable item, no module,
+    or Mimir is down.
+    """
+    pkg = (mission or {}).get("_loot_pkg") or {}
+    rewards: list[dict] = []
+    for slot in ("magic", "mimir"):
+        entry = pkg.get(slot)
+        if isinstance(entry, dict) and entry.get("name"):
+            rewards.append({
+                "name":   entry["name"],
+                "rarity": entry.get("rarity", ""),
+                "type":   entry.get("item_type", ""),
+                "notes":  entry.get("effect", ""),
+            })
+    if not rewards or not module_id:
+        return []
+    try:
+        return await enrich_items(module_id, rewards)
+    except Exception as e:
+        logger.warning(f"[MIMIR] Loot enrichment failed: {e}")
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +701,107 @@ def _cr_color(cr_str: str) -> str:
     return "#7b1e1e"
 
 
+_ABILITY_LABELS = (("STR", "str_"), ("DEX", "dex"), ("CON", "con"),
+                   ("INT", "int_"), ("WIS", "wis"), ("CHA", "cha"))
+
+
+def _ability_mod(score) -> str:
+    try:
+        mod = (int(score) - 10) // 2
+    except (TypeError, ValueError):
+        return ""
+    return f"+{mod}" if mod >= 0 else str(mod)
+
+
+def _render_curated_statblock(enemy: dict) -> str:
+    """Full runnable stat block for a creature from our `monsters` table.
+
+    The DM has to fight this thing at the table, so print what it actually does
+    -- ability scores, saves, traits, actions, reactions -- not a CR/HP/AC chip.
+    """
+    sb    = enemy.get("statblock") or {}
+    color = _cr_color(str(sb.get("cr") or 1))
+    count = enemy.get("count", 1)
+    name  = _e(sb.get("name") or enemy.get("name") or "?")
+    if count and int(count) > 1:
+        name += f' <span style="font-weight:normal;font-size:13px;">x{count}</span>'
+
+    size_word = {"T": "Tiny", "S": "Small", "M": "Medium",
+                 "L": "Large", "H": "Huge", "G": "Gargantuan"}.get(
+        str(sb.get("size") or "M")[:1].upper(), "Medium")
+
+    rows = [
+        f'<div style="font-size:18px;font-weight:bold;color:{color};">{name}</div>',
+        f'<div style="font-style:italic;color:#555;font-size:13px;margin-bottom:6px;">'
+        f'{_e(size_word)} {_e(sb.get("creature_type") or "humanoid")}</div>',
+        f'<div style="border-top:2px solid {color};margin:6px 0;"></div>',
+    ]
+
+    stat_line = " &nbsp; ".join(
+        f"<b>{lab}</b> {_e(sb.get(key))} ({_e(_ability_mod(sb.get(key)))})"
+        for lab, key in _ABILITY_LABELS if sb.get(key) is not None
+    )
+    meta = [
+        f'<b>AC</b> {_e(sb.get("ac"))}' if sb.get("ac") else "",
+        f'<b>HP</b> {_e(sb.get("hp"))}' + (
+            f' ({_e(sb.get("hp_die_count"))}d{_e(sb.get("hp_die"))})'
+            if sb.get("hp_die_count") else ""
+        ) if sb.get("hp") else "",
+        f'<b>Speed</b> {_e(sb.get("speed"))}' if sb.get("speed") else "",
+        f'<b>CR</b> {_e(sb.get("cr"))}' if sb.get("cr") else "",
+    ]
+    rows.append('<div style="font-size:13px;">' + " &nbsp; ".join(p for p in meta if p) + "</div>")
+    if stat_line:
+        rows.append(f'<div style="font-size:13px;margin-top:4px;">{stat_line}</div>')
+
+    extras = []
+    if sb.get("saves"):
+        extras.append("<b>Saves</b> " + _e(", ".join(
+            f"{k.upper()} {'+' if isinstance(v, int) and v >= 0 else ''}{v}"
+            for k, v in dict(sb["saves"]).items()
+        )))
+    if sb.get("passive_perc") is not None:
+        extras.append(f'<b>Passive Perception</b> {_e(sb.get("passive_perc"))}')
+    if sb.get("languages"):
+        extras.append(f'<b>Languages</b> {_e(sb.get("languages"))}')
+    if extras:
+        rows.append(f'<div style="font-size:13px;margin-top:4px;">{" &nbsp; ".join(extras)}</div>')
+
+    for heading, key in (("Traits", "traits"), ("Actions", "actions"),
+                         ("Bonus Actions", "bonus_actions"), ("Reactions", "reactions"),
+                         ("Legendary Actions", "legendary_actions"),
+                         ("Mythic Actions", "mythic_actions"),
+                         ("Lair Actions", "lair_actions")):
+        body = str(sb.get(key) or "").strip()
+        if not body:
+            continue
+        rows.append(f'<div style="border-top:1px solid {color};margin:8px 0 4px;"></div>')
+        rows.append(
+            f'<div style="font-variant:small-caps;font-weight:bold;letter-spacing:1px;'
+            f'color:{color};font-size:14px;">{heading}</div>'
+        )
+        for para in [p.strip() for p in body.split("\n\n") if p.strip()]:
+            head, sep, rest = para.partition(". ")
+            if sep and len(head) <= 60:
+                rows.append(f'<div style="font-size:13px;margin:3px 0;">'
+                            f'<b><i>{_e(head)}.</i></b> {_e(rest)}</div>')
+            else:
+                rows.append(f'<div style="font-size:13px;margin:3px 0;">{_e(para)}</div>')
+
+    if enemy.get("ddb_url"):
+        rows.append(
+            f'<div style="font-size:11px;margin-top:8px;">'
+            f'<a href="{_e(enemy["ddb_url"])}" style="color:#666;">D&amp;D Beyond stat block</a></div>'
+        )
+
+    return (
+        f'<div style="border:1px solid {color};border-left:5px solid {color};border-radius:6px;'
+        f'padding:12px 16px;background:#fffdf8;flex:1 1 320px;max-width:460px;">'
+        + "\n".join(rows) +
+        "</div>"
+    )
+
+
 def render_mimir_section(
     enemies: list[dict],
     rewards: list[dict],
@@ -521,7 +812,7 @@ def render_mimir_section(
     Injected at the bottom of any pipeline's module.html.
     Returns empty string if no Mimir data is present.
     """
-    has_enemies = any(e.get("catalog_data") for e in enemies)
+    has_enemies = any(e.get("catalog_data") or e.get("hp") or e.get("cr") for e in enemies)
     has_rewards = any(r.get("catalog_data") for r in rewards)
 
     if not has_enemies and not has_rewards:
@@ -536,31 +827,40 @@ def render_mimir_section(
         parts.append('<h3 style="color:#7b1e1e;margin:0 0 8px;">Encounter Monsters</h3>')
         parts.append('<div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">')
         for enemy in enemies:
-            cd = enemy.get("catalog_data")
-            if not cd:
+            # Curated `monsters` row -> print the whole stat block. These are the
+            # creatures we built and already pushed to DDB; the DM should not have
+            # to go look anything up mid-fight.
+            if enemy.get("db_backed") and enemy.get("statblock"):
+                parts.append(_render_curated_statblock(enemy))
                 continue
-            name = _e(cd.get("name", enemy.get("name", "?")))
-            cr   = _e(cd.get("cr", enemy.get("cr", "?")))
-            _hp_raw = cd.get("hp", {}).get("average") if isinstance(cd.get("hp"), dict) else cd.get("hp")
-            _ac_raw = cd.get("ac", [{}])[0].get("ac") if isinstance(cd.get("ac"), list) else cd.get("ac")
-            # Fall back to CR-based estimates when catalog doesn't supply values.
-            def _cr_estimate(cr_str, hp_formula, ac_formula):
+
+            cd = enemy.get("catalog_data") or {}
+            # Prefer our own DB-backed stats (authoritative) over the fuzzy Mimir
+            # catalog match, which often resolves grunts/bosses to a generic
+            # creature ("Construct Spirit") with no CR/HP/AC. Use cd to fill gaps only.
+            _cd_hp = cd.get("hp", {}).get("average") if isinstance(cd.get("hp"), dict) else cd.get("hp")
+            _cd_ac = cd.get("ac", [{}])[0].get("ac") if isinstance(cd.get("ac"), list) else cd.get("ac")
+            name_raw = enemy.get("name") or cd.get("name") or "?"
+            cr_raw   = enemy.get("cr") or cd.get("cr") or ""
+            hp_raw   = enemy.get("hp") or _cd_hp
+            ac_raw   = enemy.get("ac") or _cd_ac
+            if not (cr_raw or hp_raw or ac_raw or cd):
+                continue
+            # CR-based estimate fills any remaining gap.
+            def _cr_estimate(cr_str):
                 try:
                     n = float(str(cr_str).replace("1/8","0.125").replace("1/4","0.25").replace("1/2","0.5"))
-                    return str(hp_formula(n)), str(ac_formula(n))
+                    return str(max(1, int(n * 13 + 7))), str(max(10, min(18, int(n + 12))))
                 except Exception:
                     return "?", "?"
-            if not _hp_raw or not _ac_raw:
-                _hp_est, _ac_est = _cr_estimate(
-                    cr,
-                    lambda n: max(1, int(n * 13 + 7)),
-                    lambda n: max(10, min(18, int(n + 12))),
-                )
-            hp = _e(_hp_raw if _hp_raw else _hp_est)
-            ac = _e(_ac_raw if _ac_raw else _ac_est)
-            size = _e(cd.get("size", ["M"])[0] if isinstance(cd.get("size"), list) else cd.get("size", "M"))
-            ctype = _e(cd.get("type", ""))
-            color = _cr_color(str(cr))
+            _hp_est, _ac_est = _cr_estimate(cr_raw)
+            name = _e(name_raw)
+            cr   = _e(str(cr_raw) if cr_raw else "?")
+            hp = _e(hp_raw if hp_raw else _hp_est)
+            ac = _e(ac_raw if ac_raw else _ac_est)
+            size = _e((cd.get("size", ["M"])[0] if isinstance(cd.get("size"), list) else cd.get("size")) or "M")
+            ctype = _e(enemy.get("creature_type") or cd.get("type") or "")
+            color = _cr_color(str(cr_raw or 1))
             count = enemy.get("count", 1)
 
             parts.append(

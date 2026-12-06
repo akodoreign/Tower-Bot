@@ -16,27 +16,27 @@ logger = logging.getLogger(__name__)
 # Keys are short canonical names; _pick_voice() also matches verbose bulletin_type strings
 # (e.g. "human interest piece about a Warrens resident") via keyword scan.
 VOICE_MAP: dict[str, str] = {
-    "news":         "en-US-GuyNeural",      # Clear, authoritative anchor
-    "gossip":       "en-US-SaraNeural",     # Warm, conspiratorial
-    "rumour":       "en-US-SaraNeural",     # Same energy as gossip
-    "sports":       "en-US-JasonNeural",    # Energetic, arena hype
-    "arena":        "en-US-JasonNeural",    # Same — arena events
-    "weather":      "en-US-JennyNeural",    # Measured, matter-of-fact
-    "rift":         "en-US-DavisNeural",    # Deep, ominous
-    "missing":      "en-US-SaraNeural",     # Urgent, concerned
-    "bounty":       "en-US-TonyNeural",     # Gruff, bounty-board gravitas
-    "crime":        "en-US-TonyNeural",     # Same gravitas for crime/incident
-    "ad":           "en-US-AndrewNeural",   # Punchy, salesman energy
-    "classified":   "en-US-AndrewNeural",   # Classified ads — same energy
-    "faction_news": "en-US-GuyNeural",      # Official faction dispatch
-    "politics":     "en-US-GuyNeural",      # Council/guild announcements
-    "calendar":     "en-US-RogerNeural",    # Formal, civic announcement
-    "economy":      "en-US-RogerNeural",    # Market/trade reports
-    "human_interest":"en-US-NancyNeural",   # Warm, personal storytelling
-    "divine":       "en-US-DavisNeural",    # Deep, reverent
-    "npc":          "en-US-EricNeural",     # Narrator introducing a new face
+    "news":         "en-US-GuyNeural",         # Clear, authoritative anchor
+    "gossip":       "en-US-AriaNeural",        # Warm, conspiratorial
+    "rumour":       "en-US-AriaNeural",        # Same energy as gossip
+    "sports":       "en-US-SteffanNeural",     # Energetic, arena hype
+    "arena":        "en-US-SteffanNeural",     # Same — arena events
+    "weather":      "en-US-JennyNeural",       # Measured, matter-of-fact
+    "rift":         "en-US-ChristopherNeural", # Deep, ominous
+    "missing":      "en-US-AriaNeural",        # Urgent, concerned
+    "bounty":       "en-US-ChristopherNeural", # Gruff, bounty-board gravitas
+    "crime":        "en-US-ChristopherNeural", # Same gravitas for crime/incident
+    "ad":           "en-US-AndrewNeural",      # Punchy, salesman energy
+    "classified":   "en-US-AndrewNeural",      # Classified ads — same energy
+    "faction_news": "en-US-GuyNeural",         # Official faction dispatch
+    "politics":     "en-US-GuyNeural",         # Council/guild announcements
+    "calendar":     "en-US-RogerNeural",       # Formal, civic announcement
+    "economy":      "en-US-RogerNeural",       # Market/trade reports
+    "human_interest":"en-US-EmmaNeural",       # Warm, personal storytelling
+    "divine":       "en-US-ChristopherNeural", # Deep, reverent
+    "npc":          "en-US-EricNeural",        # Narrator introducing a new face
     "npc_intro":    "en-US-EricNeural",
-    "tia":          "en-US-BrianNeural",    # Tia's distinctive voice
+    "tia":          "en-US-BrianNeural",       # Tia's distinctive voice
     "tia_flash":    "en-US-BrianNeural",
 }
 _DEFAULT_VOICE = "en-US-GuyNeural"
@@ -51,19 +51,19 @@ _KEYWORD_VOICE_RULES: list[tuple[list[str], str]] = [
       "profile of", "introducing"],                           "en-US-EricNeural"),
     # Arena / combat sports
     (["arena", "duel", "argent blades", "combat sport",
-      "tournament", "championship"],                          "en-US-JasonNeural"),
+      "tournament", "championship"],                          "en-US-SteffanNeural"),
     # Rift / divine / ominous
     (["rift", "divine", "serpent choir", "religious", "god ",
-      "void", "eldritch", "planar", "collapse"],              "en-US-DavisNeural"),
+      "void", "eldritch", "planar", "collapse"],              "en-US-ChristopherNeural"),
     # Missing persons / urgent
     (["missing person", "missing persons", "last seen",
-      "whereabouts unknown"],                                  "en-US-SaraNeural"),
+      "whereabouts unknown"],                                  "en-US-AriaNeural"),
     # Bounty / crime / wanted
     (["bounty", "wanted", "crime", "incident", "theft",
-      "murder", "assault", "heist", "fugitive", "warrant"],   "en-US-TonyNeural"),
+      "murder", "assault", "heist", "fugitive", "warrant"],   "en-US-ChristopherNeural"),
     # Gossip / rumour / whisper
     (["gossip", "rumour", "rumor", "whisper", "overheard",
-      "word on the street", "scuttlebutt"],                    "en-US-SaraNeural"),
+      "word on the street", "scuttlebutt"],                    "en-US-AriaNeural"),
     # Classified ads / commercial
     (["classified ad", "advertisement", "sponsor",
       "commercial", "promotion", "ad "],                      "en-US-AndrewNeural"),
@@ -81,7 +81,7 @@ _KEYWORD_VOICE_RULES: list[tuple[list[str], str]] = [
       "letter to", "street performer", "coming-of-age",
       "small story", "curiosity", "oddity", "vendor",
       "craftsperson", "coroner", "registry of the dead",
-      "inquest", "survivor"],                                  "en-US-NancyNeural"),
+      "inquest", "survivor"],                                  "en-US-EmmaNeural"),
 ]
 
 

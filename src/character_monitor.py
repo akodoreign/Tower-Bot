@@ -54,7 +54,6 @@ DDB_BASE      = "https://character-service.dndbeyond.com/character/v5/character"
 POLL_INTERVAL = 30 * 60   # 30 minutes between full sweeps
 REQUEST_GAP   = 8         # seconds between individual character fetches
 
-# Keep file-based backup for character_memory.txt updates
 DOCS_DIR = Path(__file__).resolve().parent.parent / "campaign_docs"
 
 # Stat IDs as DDB returns them
@@ -485,93 +484,7 @@ def _update_character_memory(char_name: str, snap: dict) -> bool:
     except Exception as e:
         logger.warning(f"📊 {char_name}: DB update failed ({e}), falling back to file only")
 
-    if _db_updated:
-        return True
-
-    # --- txt file update (fallback when DB row not found) ---
-    mem_file = Path(__file__).resolve().parent.parent / "campaign_docs" / "character_memory.txt"
-    if not mem_file.exists():
-        logger.warning(f"📊 character_memory.txt not found")
-        return False
-
-    try:
-        text = mem_file.read_text(encoding="utf-8", errors="ignore")
-    except Exception as e:
-        logger.error(f"📊 Could not read character_memory.txt: {e}")
-        return False
-
-    # Find the character block
-    block_range = _find_character_block(text, char_name)
-    if block_range is None:
-        logger.warning(f"📊 {char_name}: not found in character_memory.txt")
-        return False
-    
-    start_idx, end_idx = block_range
-    char_block = text[start_idx:end_idx]
-    lines = char_block.split("\n")
-    
-    new_lines = []
-    field_updated = {
-        "CLASS": False,
-        "HP": False,
-        "STATS": False,
-        "CURRENCY": False,
-        "XP": False,
-        "INVENTORY": False,
-    }
-    
-    for line in lines:
-        # Extract field name (part before first colon only)
-        if ":" not in line:
-            new_lines.append(line)
-            continue
-        
-        key = line.split(":")[0].strip().upper()
-        
-        # Replace mechanical fields with fresh DDB data
-        if key == "CLASS" and snap.get("classes"):
-            cls_str = " / ".join(f"{c} {l}" for c, l in snap.get("classes", {}).items())
-            new_lines.append(f"CLASS: {cls_str}")
-            field_updated["CLASS"] = True
-        elif key == "HP" and snap.get("max_hp"):
-            new_lines.append(f"HP: {snap.get('max_hp', '?')}")
-            field_updated["HP"] = True
-        elif key == "STATS" and snap.get("stats"):
-            stats = snap.get("stats", {})
-            stat_str = " | ".join(f"{k} {v}" for k, v in stats.items())
-            new_lines.append(f"STATS: {stat_str}")
-            field_updated["STATS"] = True
-        elif key == "CURRENCY" and snap.get("currencies"):
-            cur = snap.get("currencies", {})
-            cur_parts = [f"{v}{k.upper()}" for k, v in cur.items() if v > 0]
-            new_lines.append(f"CURRENCY: {', '.join(cur_parts) if cur_parts else '0GP'}")
-            field_updated["CURRENCY"] = True
-        elif key == "XP" and snap.get("xp") is not None:
-            new_lines.append(f"XP: {snap.get('xp', 0):,}")
-            field_updated["XP"] = True
-        elif key == "INVENTORY" and snap.get("inventory"):
-            # Format: item (qty), item (qty)
-            inv = snap.get("inventory", {})
-            inv_parts = [f"{name} ({qty})" for name, qty in inv.items()]
-            new_lines.append(f"INVENTORY: {', '.join(inv_parts) if inv_parts else 'empty'}")
-            field_updated["INVENTORY"] = True
-        else:
-            # Preserve all other fields (ORACLE NOTES, PERSONALITY, etc)
-            new_lines.append(line)
-    
-    # Reconstruct the file
-    new_block = "\n".join(new_lines)
-    sep = "---CHARACTER---"
-    new_text = text[:start_idx] + new_block + text[end_idx:]
-    
-    try:
-        mem_file.write_text(new_text, encoding="utf-8")
-        updates = [k for k, v in field_updated.items() if v]
-        logger.info(f"✅ {char_name}: character_memory.txt updated ({', '.join(updates)})")
-        return True
-    except Exception as e:
-        logger.error(f"❌ {char_name}: failed to write character_memory.txt: {e}")
-        return False
+    return _db_updated
 
 
 # ---------------------------------------------------------------------------
@@ -620,6 +533,12 @@ async def run_character_monitor(channel) -> None:
             f"📊 Poll complete: {success} ok, {changed} changed, {failed} failed. "
             f"Next in {POLL_INTERVAL // 60}m"
         )
+        try:
+            from src.loop_health import record_loop_heartbeat
+            record_loop_heartbeat("character_monitor", ok=(failed == 0),
+                                  note=f"{success} ok, {changed} changed, {failed} failed")
+        except Exception:
+            pass
         await asyncio.sleep(POLL_INTERVAL)
 
 

@@ -11,3 +11,22 @@ pytest==8.3.4
 pytest-asyncio==0.24.0
 PyYAML>=6.0
 Pillow>=10.0.0
+mysql-connector-python==9.6.0  # matches the MySQL 9.6 server
+flask>=3.0
+flask-cors>=5.0
+waitress==3.0.2  # production server for the internet-facing dashboard
+websockets>=16,<17
+numpy
+lxml
+pymupdf
+pdfplumber
+python-docx
+pycryptodome
+imageio
+imageio-ffmpeg
+edge-tts>=7.0
+mcp>=1.27,<2  # mimir_client drives ClientSession by hand; 2.x hangs on initialize
+# Intel NPU models (src/npu.py); ONNX files live in C:\AI\models\npu, see npu.py
+openvino==2026.4.1
+tokenizers==0.23.3
+huggingface_hub==2.4.0  # only to fetch those models

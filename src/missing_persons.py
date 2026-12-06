@@ -63,12 +63,17 @@ def _load_missing() -> List[Dict]:
 def _save_missing_record(record: Dict) -> int:
     """Save a new missing person record."""
     try:
-        return db.insert("missing_persons", {
+        row = {
             "person_name": record.get("name", "Unknown"),
             "last_seen_location": record.get("district", "Unknown"),
             "status": "missing" if not record.get("resolved") else "found",
             "reported_at": datetime.now(),
-        })
+        }
+        if record.get("body"):
+            row["body"] = record["body"]
+        if record.get("filed_by"):
+            row["filed_by"] = record["filed_by"]
+        return db.insert("missing_persons", row)
     except Exception as e:
         logger.error(f"Missing persons save error: {e}")
         return 0

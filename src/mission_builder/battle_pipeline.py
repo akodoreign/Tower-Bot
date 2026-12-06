@@ -38,7 +38,6 @@ from __future__ import annotations
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -46,7 +45,6 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List, Any, Tuple
 
-import httpx
 
 from src.log import logger
 from src.mission_builder.html_renderer import _faction_color, _page
@@ -61,7 +59,6 @@ from src.mission_builder.monster_roster import (
 OUTPUT_BASE  = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL    = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 MAX_TIMER_DAYS = 5
 
@@ -422,6 +419,30 @@ def _determine_conflict_type(mission: dict) -> str:
     return "faction_vs_faction"
 
 
+# Distinct, mechanically varied hazards used to steer the local model and to
+# dedupe repeats across pocket fights. Local to the battle pipeline by design.
+BATTLE_FALLBACK_HAZARDS = [
+    "Tilted rubble turns half the zone into difficult terrain.",
+    "Ruptured conduits vent scalding steam in a 10-ft line each round (DC 13 Dex save or 1d6 fire).",
+    "Flickering light leaves the far half lightly obscured until a light source is planted.",
+    "A sagging upper floor drops debris if three or more combatants cluster (DC 14 Dex save).",
+    "A rift seam in the floor drags Medium-or-smaller creatures 5 ft toward it (DC 12 Str save).",
+    "Snapped cabling whips live current across one chokepoint (DC 13 Dex save or 1d8 lightning).",
+]
+
+
+def _cr_sort_key(m: Dict) -> float:
+    """Numeric CR for ordering; tolerates ints, decimals, and '1/2' style."""
+    raw = str(m.get("cr") if isinstance(m, dict) else m or "0").strip()
+    try:
+        if "/" in raw:
+            n, d = raw.split("/")
+            return float(n) / float(d)
+        return float(raw)
+    except Exception:
+        return 0.0
+
+
 def _pick_void_creatures(target_cr: int, count: int) -> List[Dict]:
     rows = get_monsters_by_cr_sources(
         max(1, target_cr - 2),
@@ -431,6 +452,9 @@ def _pick_void_creatures(target_cr: int, count: int) -> List[Dict]:
         sources=("undercity", "undercity_high_cr"),
     )
     if rows:
+        # Order ascending so the boss CR escalates across fights instead of
+        # bouncing (e.g. 13/13/9). Grunt counts already ramp per fight.
+        rows = sorted(rows, key=_cr_sort_key)
         return [
             {"name": m["name"], "cr": str(m.get("cr") or target_cr), "desc": monster_summary(m), "db_monster": m, "bulk": False}
             for m in rows
@@ -479,7 +503,10 @@ def _battle_mimir_enemies(
             f"{fight.get('enemy_desc', '')} {fight.get('enemy_tactic', '')}"
         ).strip()
         if fight.get("db_enemy"):
-            entry = mission_enemy_entry(fight["db_enemy"], count=count, notes=note)
+            # In void / breakout fights the DB enemy is a single statted boss,
+            # not N grunts; show it as x1 so the reference is not "boss x14".
+            boss_count = 1 if conflict_type in ("faction_vs_void", "monster_breakout") else count
+            entry = mission_enemy_entry(fight["db_enemy"], count=boss_count, notes=note)
             key = (str(entry.get("name", "")).lower(), str(entry.get("cr", cr)))
             if key in seen:
                 seen[key]["count"] += count
@@ -536,6 +563,19 @@ def _safe_filename(text: str, maxlen: int = 50) -> str:
 # Ollama generation helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, tokens: int = 1400) -> str:
     """Call Ollama via the shared queue with up to 10 retries and backoff."""
     from src.ollama_queue import call_ollama
@@ -545,7 +585,7 @@ async def _ollama(prompt: str, tokens: int = 1400) -> str:
         "messages": [{"role": "user", "content": prompt}],
         "stream":   False,
         "think":    False,
-        "options":  {"temperature": 0.84, "num_predict": tokens},
+        "options":  {"temperature": 0.84, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)},
     }
 
     max_attempts = 10
@@ -662,6 +702,15 @@ async def _generate_pocket_fight(
     reinforce_chance = 40 + fight_index * 10  # later fights more likely to have reinforcement
     db_enemy = None
 
+    # Per-fight zone + hazard variety so the pocket fights do not all read as
+    # "the central plaza" with the same "unstable ground" hazard. Steers the
+    # small local model toward a distinct zone/hazard each call. Local to this
+    # pipeline by design (project rule: pipelines stay independent).
+    _zones = ["the outer approach", "the breached threshold", "the central hold",
+              "the inner sanctum", "the collapsed rear gallery", "the high gantries"]
+    zone = _zones[fight_index % len(_zones)]
+    fb_hazard = BATTLE_FALLBACK_HAZARDS[fight_index % len(BATTLE_FALLBACK_HAZARDS)]
+
     if conflict_type == "faction_vs_void" and void_creatures:
         creature = void_creatures[fight_index % len(void_creatures)]
         enemy_desc = f"{creature['name']} (CR {creature['cr']}) — {creature['desc']}"
@@ -689,7 +738,9 @@ async def _generate_pocket_fight(
 
 FIGHT NUMBER: {fight_index + 1}
 CONFLICT TYPE: {CONFLICT_TYPES[conflict_type]['label']}
-LOCATION: {location['name']}, {location['district']}
+LOCATION: {zone} of {location['name']}, {location['district']}
+THIS IS FIGHT {fight_index + 1} of the battle and MUST take place in a different part of the site than the other fights.
+Suggested hazard angle for this zone (rephrase in your own words, do not copy verbatim): {fb_hazard}
 ENEMY: {enemy_name} — {enemy_desc}
 GRUNT COUNT: {grunt_count} grunts + 1 lieutenant at CR {cr_target}
 REINFORCEMENT CHANCE: {reinforce_chance}% — {conflict_cfg['reinforcement']}
@@ -718,8 +769,8 @@ Write ONLY a JSON object, no markdown:
     return {
         "index":                fight_index + 1,
         "name":                 data.get("name", f"Pocket Fight {fight_index + 1}"),
-        "read_aloud":           data.get("read_aloud", f"The fight spills into {location['name']}. {enemy_name} hold the ground ahead — there are more of them than you'd like."),
-        "setting":              data.get("setting", f"A clash near {location['name']}."),
+        "read_aloud":           data.get("read_aloud", f"The fight pushes into {zone} of {location['name']}. {enemy_name} hold the ground ahead, and there are more of them than you would like."),
+        "setting":              data.get("setting", f"A clash in {zone} of {location['name']}."),
         "enemy_name":           enemy_name,
         "enemy_desc":           enemy_desc,
         "grunt_count":          grunt_count,
@@ -727,7 +778,7 @@ Write ONLY a JSON object, no markdown:
         "reinforce_chance":     reinforce_chance,
         "reinforcement_trigger":data.get("reinforcement_trigger", "When grunts drop below half."),
         "enemy_tactic":         data.get("enemy_tactic", "Press forward with numbers."),
-        "hazard":               data.get("environmental_hazard"),
+        "hazard":               data.get("environmental_hazard") or fb_hazard,
         "outcome_won":          data.get("outcome_if_won", "The tide shifts slightly in the party's favour."),
         "outcome_lost":         data.get("outcome_if_lost", "The enemy presses the advantage."),
         "db_enemy":             db_enemy,
@@ -822,102 +873,22 @@ Write ONLY a JSON object, no markdown:
 # A1111 map generation
 # ---------------------------------------------------------------------------
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[BATTLE] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[BATTLE] A1111 unavailable after 10 attempts")
-    return False
-
-
 async def _generate_battle_map(
     conflict_type: str,
     location: Dict,
     out_dir: Path,
 ) -> Optional[Path]:
     out = out_dir / "battle_map.png"
-    conflict_cfg = CONFLICT_TYPES[conflict_type]
-    loc_desc = (location.get("description") or "")[:150]
-    _hint = conflict_cfg["map_hint"]
-    is_dungeon = "dungeon" in _hint.lower()
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-
-    prompt = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        _hint,
-        f"{location['name']} {location['district']}",
-        loc_desc,
-        "multiple entry zones, cover positions, open killing ground, flanking routes",
-        "high fantasy cyberpunk fusion, wealth-stratified city",
-    ]))
-    negative = "characters, people, isometric, perspective, watermark, text"
-    payload = {
-        "prompt":          prompt,
-        "negative_prompt": negative,
-        "width":  1280,
-        "height": 1024,
-        "steps":  20,
-        "cfg_scale": 1.0,
-        "sampler_name": "Euler",
-        "seed": -1,
-    }
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    max_map_attempts = 10
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            from src.news_feed import a1111_lock
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("battle_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[BATTLE] A1111 deferred by resource cop: {decision.reason}")
-                from src.mission_builder.vtt_renderer import save_vtt_battlemap
-                save_vtt_battlemap(out, None, context={"title": location.get("name"), "location": location, "prompt": prompt, "kind": "battle"})
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(out, images[0], context={"title": location.get("name"), "location": location, "prompt": prompt, "kind": "battle"})
-            logger.info(f"[BATTLE] Map saved: {out.name}")
-            return out
-        except Exception as e:
-            logger.warning(f"[BATTLE] Map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[BATTLE] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-
-    logger.error("[BATTLE] Map generation failed after 10 attempts — using deterministic fallback")
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    save_vtt_battlemap(out, None, context={"title": location.get("name"), "location": location, "prompt": prompt, "kind": "battle"})
-    logger.info(f"[BATTLE] Deterministic VTT map saved: {out.name}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-# HTML rendering helpers
-# ---------------------------------------------------------------------------
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": location.get("faction", "")},
+        out,
+        mission_type="battle",
+        location_name=location.get("name", ""),
+        district=location.get("district", ""),
+        description=f"{conflict_type} {(location.get('description') or '')[:150]}",
+        map_type="street",
+    )
 
 def _e(text: Any) -> str:
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -1134,6 +1105,8 @@ def render_battle_module(
     # Scaling
     body += _card("Live Scaling", f'<div style="color:#8a7a5c;font-size:12px;">{_e(_party_scaling_note(strength))}</div>', "#4a3f34")
 
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, hiring_faction)
 
 
@@ -1276,6 +1249,20 @@ async def build_battle_module(mission: dict, out_dir: Optional[Path] = None) -> 
     )
     pocket_fights: List[Dict] = list(pocket_results)
 
+    # Dedupe near-identical hazards across fights (the small local model often
+    # echoes the same line); swap repeats for a distinct, unused hazard.
+    _seen_haz: set = set()
+    for _f in pocket_fights:
+        _h = (_f.get("hazard") or "").strip()
+        _key = _h.lower()[:40]
+        if not _h or _key in _seen_haz:
+            for _cand in BATTLE_FALLBACK_HAZARDS:
+                if _cand.lower()[:40] not in _seen_haz:
+                    _f["hazard"] = _cand
+                    _key = _cand.lower()[:40]
+                    break
+        _seen_haz.add(_key)
+
     debrief = await _generate_debrief(
         mission, conflict_type, hiring_faction, contact, location, briefing
     )
@@ -1283,13 +1270,10 @@ async def build_battle_module(mission: dict, out_dir: Optional[Path] = None) -> 
     # Map
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_battle_map(conflict_type, location, out_dir)
-        else:
-            logger.warning("[BATTLE] A1111 not available — skipping map")
+        map_path = await _generate_battle_map(conflict_type, location, out_dir)
 
     # Mimir: catalog-enriched stat blocks for this battle
-    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="battle")
     _b_enemies = _battle_mimir_enemies(pocket_fights, glory, strength, conflict_type)
     _enriched = await _me(_mimir_id or "", _b_enemies)
@@ -1305,19 +1289,24 @@ async def build_battle_module(mission: dict, out_dir: Optional[Path] = None) -> 
                     for _e in _b_enemies:
                         if not _e.get("name"):
                             continue
+                        # Curated monsters are already on DDB with their real stats.
+                        # Re-pushing would just create a second, worse copy.
+                        if _e.get("ddb_url"):
+                            logger.debug(f"[DDB_HB] Already on DDB, skipping: {_e['name']!r}")
+                            continue
                         _cr = str(_e.get("cr", "1"))
                         try:
                             _cr_num = float(_cr.replace("1/8", "0.125").replace("1/4", "0.25").replace("1/2", "0.5"))
                         except Exception:
                             _cr_num = 1.0
-                        _prebuilt = {
+                        _prebuilt = dict(_e.get("statblock") or {}) or {
                             "hp":            _e.get("hp") or max(1, int(_cr_num * 13 + 7)),
                             "ac":            _e.get("ac") or max(10, min(18, int(_cr_num + 12))),
                             "creature_type": _e.get("creature_type", "humanoid"),
                             "speed":         _e.get("speed", "30 ft."),
                         }
                         _atks = _e.get("attacks", [])
-                        if _atks:
+                        if _atks and not _prebuilt.get("actions"):
                             _prebuilt["actions"] = "\n\n".join(
                                 f"**{a.split('.')[0]}.** {'.'.join(a.split('.')[1:]).strip()}"
                                 if '.' in a else f"**Attack.** {a}"
@@ -1328,9 +1317,9 @@ async def build_battle_module(mission: dict, out_dir: Optional[Path] = None) -> 
                             logger.info(f"[DDB_HB] Direct push: {_e['name']!r} CR {_cr}")
                         except Exception as _de:
                             logger.warning(f"[DDB_HB] Direct push failed for {_e.get('name')!r}: {_de}")
-                asyncio.create_task(_push_all_direct())
+                await _push_all_direct()
         except Exception as _dex:
-            logger.warning(f"[DDB_HB] Could not start direct push task: {_dex}")
+            logger.warning(f"[DDB_HB] DDB direct push failed: {_dex}")
 
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Battle Map")
@@ -1341,7 +1330,8 @@ async def build_battle_module(mission: dict, out_dir: Optional[Path] = None) -> 
         briefing, pocket_fights, glory, glory_slot, support_actions, debrief,
         strength, map_path, out_dir,
     )
-    module_html += _ms(_enriched, [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms(_enriched, _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_battle_session(
@@ -1424,8 +1414,8 @@ async def build_battle_module(mission: dict, out_dir: Optional[Path] = None) -> 
 
     # DB slug
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="BATTLE")
     except Exception as _e:
         logger.warning(f"[BATTLE] Could not write module_slug: {_e}")
 

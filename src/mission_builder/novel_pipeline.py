@@ -577,20 +577,16 @@ async def _pass5_generate_maps(
     title: str,
     out_dir: Path,
 ) -> list[Path]:
-    """
-    Read maps_manifest.json from Pass 3 and generate each map
-    via A1111 + DD_Table_RPG LoRA. Index all maps in image_refs DB.
-    """
-    from src.mission_builder.image_generator import generate_location_map
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap_bytes
-    from src.news_feed import a1111_lock
-    from src.db_api import raw_query, raw_execute
+    """Read maps_manifest.json and copy matching maps from battle_maps_library."""
     import json as _json
+    import shutil
+    from src.db_api import raw_execute
+    from src.mission_builder.vtt_renderer import write_grid_sidecar
+    from src.battle_map_library import get_maps_for_mission
 
-    # maps_manifest.json is the authoritative source (written by Pass 3)
     manifest_path = out_dir / "maps_manifest.json"
     if not manifest_path.exists():
-        logger.warning("[MAPS] No maps_manifest.json found — skipping map generation")
+        logger.warning("[MAPS] No maps_manifest.json found ? skipping maps")
         return []
 
     try:
@@ -598,87 +594,68 @@ async def _pass5_generate_maps(
         if not isinstance(map_entries, list):
             map_entries = []
     except Exception as e:
-        logger.warning(f"[MAPS] maps_manifest.json parse error: {e} — skipping")
+        logger.warning(f"[MAPS] maps_manifest.json parse error: {e} ? skipping")
         return []
 
-    if not map_entries:
-        logger.info("[MAPS] No parseable map entries found in maps.md")
-        return []
-
-    logger.info(f"[MAPS] Pass 5 — Generating {len(map_entries)} maps ...")
-    maps_dir  = out_dir / "maps"
+    maps_dir = out_dir / "maps"
     maps_dir.mkdir(exist_ok=True)
     map_paths: list[Path] = []
 
-    for loc in map_entries[:6]:  # cap at 6 maps per module
-        loc_name   = loc.get("name", "Unknown Location")
-        loc_type   = loc.get("type", "interior")
-        loc_desc   = loc.get("description", "")
-        loc_feats  = ", ".join(loc.get("features", []))
-        loc_grid   = loc.get("ascii", loc.get("ascii_grid", ""))
-        loc_size   = loc.get("size", "30x30")
-        loc_prompt = f"{loc_desc} {loc_feats}".strip() or loc_name
-
-        # Check DB cache first
-        cached = raw_query(
-            "SELECT image_path FROM image_refs "
-            "WHERE entity_type='location_map' AND entity_name=%s LIMIT 1",
-            (loc_name,),
-        )
-        if cached and Path(cached[0]["image_path"]).exists():
-            map_paths.append(Path(cached[0]["image_path"]))
-            logger.info(f"[MAPS]   Reused cached map: {loc_name!r}")
-            raw_execute(
-                "UPDATE image_refs SET ref_count=ref_count+1, updated_at=NOW() "
-                "WHERE entity_type='location_map' AND entity_name=%s",
-                (loc_name,),
-            )
+    for loc in map_entries[:6]:
+        loc_name = loc.get("name", "Unknown Location")
+        loc_type = loc.get("type", "interior")
+        mission_hint = {
+            "title": title,
+            "location_name": loc_name,
+            "location": loc_name,
+            "district": loc.get("district") or loc.get("area") or "",
+            "area": loc.get("area") or loc.get("district") or loc_name,
+            "mission_type": loc.get("mission_type") or loc_type,
+            "type": loc.get("mission_type") or loc_type,
+            "description": loc.get("description", ""),
+            "tier": loc.get("tier", ""),
+            "map_memory_key": f"{loc.get('district') or loc_name}:{loc_name}",
+        }
+        selected = get_maps_for_mission(mission_hint, count=1)
+        if not selected:
+            logger.info(f"[MAPS] No library map found for {loc_name!r}; skipping")
             continue
+        row = selected[0]
+        src_path = Path(row.get("file_path") or "")
+        if not src_path.exists():
+            logger.warning(f"[MAPS] Library map file missing for {loc_name!r}: {src_path}")
+            continue
+        safe_name = _safe_filename(loc_name, 30)
+        suffix = src_path.suffix or ".png"
+        map_file = maps_dir / f"{safe_name}_library_{row.get('id')}{suffix}"
+        if not map_file.exists():
+            shutil.copy2(src_path, map_file)
+            write_grid_sidecar(map_file, mission_hint)
+        map_paths.append(map_file)
+        raw_execute(
+            "INSERT INTO image_refs "
+            "(entity_type, entity_name, image_path, metadata_json) "
+            "VALUES ('location_map', %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE image_path=VALUES(image_path), "
+            "metadata_json=VALUES(metadata_json), ref_count=ref_count+1, updated_at=NOW()",
+            (
+                loc_name,
+                str(map_file),
+                _json.dumps({
+                    "type": loc_type,
+                    "mission_title": title,
+                    "source": "battle_maps_library",
+                    "battle_map_id": row.get("id"),
+                    "source_file_path": row.get("file_path", ""),
+                    "district": mission_hint["district"],
+                    "mission_type": mission_hint["mission_type"],
+                }),
+            ),
+        )
+        logger.info(f"[MAPS] Reused library map #{row.get('id')}: {loc_name!r}")
 
-        logger.info(f"[MAPS]   Generating: {loc_name!r} ({loc_type})")
-        try:
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("novel_location_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[MAPS]   A1111 deferred by resource cop for {loc_name!r}: {decision.reason}")
-                continue
-            async with a1111_lock:
-                img_bytes = await generate_location_map(
-                    loc_name, loc_prompt, loc_type, ascii_grid=loc_grid
-                )
-            if img_bytes:
-                safe_name = _safe_filename(loc_name, 30)
-                ts        = datetime.now().strftime("%Y%m%d_%H%M%S")
-                map_file  = maps_dir / f"{safe_name}_{ts}.png"
-                map_context = {
-                    "title": loc_name,
-                    "location": loc_name,
-                    "description": loc_desc,
-                    "prompt": loc_prompt,
-                    "kind": loc_type,
-                }
-                save_vtt_battlemap_bytes(map_file, img_bytes, context=map_context)
-                map_paths.append(map_file)
-                raw_execute(
-                    "INSERT INTO image_refs "
-                    "(entity_type, entity_name, image_path, metadata_json) "
-                    "VALUES ('location_map', %s, %s, %s) "
-                    "ON DUPLICATE KEY UPDATE image_path=VALUES(image_path), "
-                    "ref_count=ref_count+1, updated_at=NOW()",
-                    (loc_name, str(map_file),
-                     json.dumps({"type": loc_type, "prompt": loc_prompt[:200], "mission_title": title})),
-                )
-                logger.info(f"[MAPS]   Done: {map_file.name} ({len(img_bytes)//1024}KB)")
-        except Exception as e:
-            logger.warning(f"[MAPS]   Failed for {loc_name!r}: {e}")
-
-    logger.info(f"[MAPS] Pass 5 complete — {len(map_paths)} maps generated")
+    logger.info(f"[MAPS] Pass 5 complete ? {len(map_paths)} library maps copied")
     return map_paths
-
-
-# ---------------------------------------------------------------------------
-# Final assembly — index.md + Discord-ready metadata
-# ---------------------------------------------------------------------------
 
 def _write_index(
     out_dir: Path,

@@ -11,6 +11,7 @@ window (default 1:00 AM – 2:00 AM local time) and uses Ollama to:
 All learning is logged to logs/journal.txt for DM review.
 """
 
+from src.gpu_queue import text_post
 import os
 import re
 import json
@@ -96,7 +97,28 @@ def _journal(entry: str):
 
 # ── Ollama Helper ──────────────────────────────────────────────────────
 
-async def _ask_ollama(prompt: str, system: str = "", timeout: int = 120) -> str:
+def _fit_ctx(prompt: str, reply_tokens: int = 1200) -> int:
+    """Size the Ollama context window to the prompt + planned reply.
+
+    With no num_ctx set, Ollama uses a small default and silently truncates --
+    the oversized prompt goes in, a 1-char reply comes back, and the caller
+    treats it as "nothing learned" rather than as a failure. That is exactly how
+    the hourly news bulletin died for weeks.
+
+    The learning loop is the worst possible place for this, because every one of
+    its prompts GROWS WITH THE WORLD: 30 bulletins, 50 missions, the whole NPC
+    roster, faction reputation, failure logs, pipeline source. It ran for months
+    with no sizing at all. Only raises; capped at 32k. Local by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
+async def _ask_ollama(prompt: str, system: str = "", timeout: int = 120,
+                      reply_tokens: int = 1200) -> str:
     """Send a prompt to Ollama and return the response text."""
     messages = []
     if system:
@@ -110,14 +132,26 @@ async def _ask_ollama(prompt: str, system: str = "", timeout: int = 120) -> str:
             logger.info(f"self_learning: Ollama deferred by resource cop: {decision.reason}")
             _OLLAMA_DEFERRED_REASON.set(decision.reason or "resource cop busy")
             return ""
+        ctx = _fit_ctx(system + prompt, reply_tokens)
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(OLLAMA_URL, json={
+            resp = await text_post(client, OLLAMA_URL, json={
                 "model": OLLAMA_MODEL,
                 "messages": messages,
                 "stream": False,
+                "options": {"num_ctx": ctx, "num_predict": reply_tokens},
             })
             data = resp.json()
-            return data.get("message", {}).get("content", "").strip()
+            reply = data.get("message", {}).get("content", "").strip()
+            # A near-empty reply to a large prompt is the silent-truncation
+            # signature. Say so out loud instead of returning "" and letting the
+            # caller record it as "nothing worth learning today".
+            if len(reply) < 40 and len(prompt) > 2000:
+                logger.warning(
+                    "self_learning: %d-char prompt (num_ctx=%d) returned only %d chars "
+                    "-- possible context overflow, not an empty finding",
+                    len(prompt), ctx, len(reply)
+                )
+            return reply
     except Exception as e:
         logger.error(f"self_learning: Ollama call failed: {e}")
         return ""
@@ -129,8 +163,15 @@ async def _study_news_memory() -> Optional[str]:
     """Read recent news bulletins from MySQL and extract recurring themes."""
     try:
         from src.db_api import raw_query as _rq
+        # Retracted bulletins are excluded at the query. They keep their prose
+        # in `bulletin_text` as the record of what the city read, but `facts` is
+        # emptied -- and the `facts or bulletin_text` fallback below would have
+        # reached straight past the emptied field and fed the retracted prose to
+        # the learner, which is the one reader that turns a bad bulletin into a
+        # persisted "lesson".
         rows = _rq(
             "SELECT bulletin_text, facts, created_at FROM news_memory "
+            "WHERE news_type IS NULL OR news_type NOT LIKE 'retracted\\_%' "
             "ORDER BY id DESC LIMIT 30"
         ) or []
         recent_text = "\n---\n".join(
@@ -167,9 +208,11 @@ def _load_missions_from_db(limit: int = 50) -> List[Dict]:
     """Load recent missions from MySQL."""
     try:
         from src.db_api import raw_query as _rq
+        # SELECT * -- `difficulty` in particular is a real column that is ABSENT
+        # from mission_json on ~2/3 of rows, so naming a subset meant the learner
+        # read difficulty off the blob and usually got nothing.
         rows = _rq(
-            "SELECT title, status, tier, faction, mission_json FROM missions "
-            "ORDER BY id DESC LIMIT %s", (limit,)
+            "SELECT * FROM missions ORDER BY id DESC LIMIT %s", (limit,)
         ) or []
         missions = []
         for row in rows:
@@ -179,8 +222,9 @@ def _load_missions_from_db(limit: int = 50) -> List[Dict]:
                     mj = json.loads(mj)
                 except Exception:
                     mj = {}
-            m = {**mj, "title": row["title"], "status": row["status"],
-                 "tier": row["tier"], "faction": row["faction"]}
+            m = dict(mj) if isinstance(mj, dict) else {}
+            m.update({k: v for k, v in row.items()
+                      if k != "mission_json" and v is not None})
             # Normalise legacy keys
             if row["status"] in ("completed",):
                 m.setdefault("resolved", True)
@@ -748,15 +792,11 @@ Keep it under 1800 characters. Focus on the seeds."""
 
 # ── Columbus — Map Quality Review ────────────────────────────────────
 
-async def _study_maps_today() -> Optional[str]:
+async def _study_generated_maps_legacy() -> Optional[str]:
     """
-    Columbus reviews maps generated since yesterday midnight.
-
-    Scans generated_modules/*/maps/ for PNG files written today, reconstructs
-    what prompt/settings were used from the map filename + DB image_refs metadata,
-    then runs ColumbusAgent on the full set. Findings go to src.log and journal.
-    Consensus fixes (where Columbus identifies a clear actionable change) go to
-    PATCHES.md in the same format the /patches command reads.
+    DEAD — superseded by _study_maps_today() at line ~1029 which maintains
+    battle_maps_library tags instead. This function is never called.
+    Kept for reference only; do not call or schedule it.
     """
     from src.agents.learning_agents import ColumbusAgent
 
@@ -1026,6 +1066,124 @@ This file contains proposed improvements generated by the self-learning system.
 # ── Pipeline Type Review ──────────────────────────────────────────────
 
 # All playable mission type pipelines — novel/published are excluded (not DM-facing missions)
+async def _study_maps_today() -> Optional[str]:
+    """
+    Columbus now maintains the downloaded map library tags.
+
+    The old Columbus pass reviewed freshly generated maps and wrote prompt
+    patches. Map generation is no longer the active path, so this nightly job
+    refreshes battle_maps_library matching fields from live gazetteer context.
+    """
+    from scripts.backfill_battle_map_area_tags import (
+        as_json_list,
+        load_known_districts,
+        ordered_unique,
+        rebuild_row,
+        slugify,
+    )
+
+    try:
+        from src.db_api import raw_execute, raw_query
+    except Exception as e:
+        logger.error(f"Columbus map tagging: DB helpers unavailable: {e}")
+        return None
+
+    limit = int(os.getenv("COLUMBUS_MAP_TAG_LIMIT", "80"))
+    known = load_known_districts()
+    if not known:
+        _journal("Columbus map tagging: no gazetteer districts found - skipped")
+        logger.warning("Columbus map tagging: no gazetteer districts found")
+        return None
+
+    try:
+        rows = raw_query(
+            "SELECT id, file_path, map_type, reddit_title, suitable_districts, "
+            "suitable_mission_types, tags, wealth_tier, analysis_notes "
+            "FROM battle_maps_library "
+            "ORDER BY COALESCE(analyzed_at, created_at, '1970-01-01') ASC, id ASC "
+            "LIMIT %s",
+            (limit,),
+        ) or []
+    except Exception as e:
+        logger.error(f"Columbus map tagging query failed: {e}")
+        return None
+
+    if not rows:
+        _journal("Columbus map tagging: no library maps found")
+        logger.info("Columbus map tagging: no library maps found")
+        return None
+
+    changed = 0
+    sampled: List[str] = []
+    district_counts: Dict[str, int] = {}
+    mission_counts: Dict[str, int] = {}
+
+    for row in rows:
+        rebuilt = rebuild_row(row, known)
+        old_districts = ordered_unique([slugify(v) for v in as_json_list(row.get("suitable_districts"))])
+        old_missions = ordered_unique([slugify(v) for v in as_json_list(row.get("suitable_mission_types"))])
+        old_tags = ordered_unique([slugify(v) for v in as_json_list(row.get("tags"))])
+
+        if (
+            rebuilt["suitable_districts"] == old_districts
+            and rebuilt["suitable_mission_types"] == old_missions
+            and rebuilt["tags"] == old_tags
+        ):
+            continue
+
+        raw_execute(
+            "UPDATE battle_maps_library SET suitable_districts=%s, "
+            "suitable_mission_types=%s, tags=%s, analyzed_at=NOW(), "
+            "analysis_notes=%s WHERE id=%s",
+            (
+                json.dumps(rebuilt["suitable_districts"]),
+                json.dumps(rebuilt["suitable_mission_types"]),
+                json.dumps(rebuilt["tags"]),
+                "Columbus map tag audit: refreshed districts, mission types, and tags from gazetteer context.",
+                row["id"],
+            ),
+        )
+        changed += 1
+
+        for district in rebuilt["suitable_districts"]:  # type: ignore[index]
+            district_counts[district] = district_counts.get(district, 0) + 1
+        for mission in rebuilt["suitable_mission_types"]:  # type: ignore[index]
+            mission_counts[mission] = mission_counts.get(mission, 0) + 1
+        if len(sampled) < 6:
+            sampled.append(
+                f"#{row['id']} {row.get('map_type') or 'unknown'}: "
+                f"{old_districts or '[]'} -> {rebuilt['suitable_districts']}; "
+                f"tags={rebuilt['tags'][:8]}"
+            )
+
+    district_top = sorted(district_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
+    mission_top = sorted(mission_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
+    logger.info(f"Columbus map tagging refreshed {changed}/{len(rows)} audited library row(s)")
+    _journal(
+        f"Columbus map tagging: refreshed {changed}/{len(rows)} audited map row(s)\n"
+        + "\n".join(f"  {line}" for line in sampled)
+    )
+    if changed == 0:
+        return None
+
+    return (
+        f"# Skill: Columbus Map Tagging - {datetime.now().strftime('%Y-%m-%d')}\n"
+        f"**Keywords:** maps, vtt, battlemap, tags, gazetteer, columbus\n"
+        f"**Category:** learned\n"
+        f"**Version:** 1\n"
+        f"**Source:** self-learned\n\n"
+        f"## Rows Audited\n{len(rows)} library maps\n\n"
+        f"## Rows Refreshed\n{changed}\n\n"
+        f"## Top District Links\n"
+        + "\n".join(f"- {name}: {count}" for name, count in district_top)
+        + "\n\n## Top Mission Links\n"
+        + "\n".join(f"- {name}: {count}" for name, count in mission_top)
+        + "\n\n## Sample Updates\n"
+        + "\n".join(f"- {line}" for line in sampled)
+    )
+
+
+# All playable mission type pipelines; novel/published are excluded.
 _PIPELINE_ROSTER = [
     "ambush", "assault", "battle", "defense", "discovery",
     "escort", "exploration", "first_contact", "gather", "heist",
@@ -1547,11 +1705,13 @@ async def _study_ad_generation() -> str:
         "SELECT party_name FROM adventurer_parties ORDER BY RAND() LIMIT 8"
     ) or []
 
-    existing = get_global_state("generated_ads") or []
-    if isinstance(existing, str):
-        try: existing = json.loads(existing)
-        except: existing = []
-    recent_names = {ad.get("shop_name","") for ad in existing[-60:]}
+    # Recent shop names, so the generator does not repeat itself. Straight from
+    # the table now -- this used to decode a 34KB JSON list to read 60 names.
+    try:
+        from src.ad_registry import all_ads
+        recent_names = {a.get("shop_name") or "" for a in all_ads(limit=60)}
+    except Exception:
+        recent_names = set()
 
     place_lines = [
         f"  - {p['name']} ({p['district']}, {p['place_type']}): {str(p.get('description',''))[:80]}"
@@ -1607,15 +1767,37 @@ Output ONLY a valid JSON array, no commentary."""
         a for a in new_ads
         if isinstance(a, dict) and a.get("shop_name") and a.get("ad_text") and a.get("district")
     ]
-    existing.extend(valid)
-    existing = existing[-200:]
-    set_global_state("generated_ads", existing)
+    # One row per ad, tags in their own table. The blob capped itself at the
+    # last 200 entries purely because the whole history had to fit in a column.
+    try:
+        from src.ad_registry import add_ad
+        for a in valid:
+            add_ad(a)
+    except Exception as exc:
+        logger.error(f"ad generation: could not persist ads: {exc}")
 
     lines = [f"  [{a.get('ad_type','shop')}] {a.get('shop_name')} — {a.get('district')}" for a in valid]
     return "## Nightly Ad Generation\nGenerated {} new ads:\n{}".format(len(valid), "\n".join(lines))
 
 
 # ── Council Outcome Dispatches ─────────────────────────────────────────
+
+def _council_canon() -> str:
+    """Who holds which post, for the dispatch writer.
+
+    Council dispatches are LLM prose inserted straight into `news_memory`, and
+    the prompt above explicitly offers "scandal" and "corruption" as outcomes.
+    Without this the obvious way to dramatise a contested ruling is to remove
+    whoever lost -- and that becomes world memory the moment it is written.
+    """
+    try:
+        from src.canon_guard import protected_block
+        block = protected_block()
+        return ("CANON — do not contradict:\n" + block) if block else ""
+    except Exception as exc:
+        logger.debug(f"self_learning: canon block unavailable: {exc}")
+        return ""
+
 
 def _normalize_council_topic(topic: object) -> str:
     """Normalize council topics for exact duplicate checks."""
@@ -1646,10 +1828,13 @@ async def _study_council_outcomes() -> str:
     from datetime import datetime, timedelta
     from src.db_api import raw_query, raw_execute, get_global_state
 
-    rulings_raw = get_global_state("council_rulings") or []
-    if isinstance(rulings_raw, str):
-        try: rulings_raw = json.loads(rulings_raw)
-        except: rulings_raw = []
+    # Rulings are rows now (`council_rulings` + `council_ruling_votes`), not a
+    # JSON list in global_state. recent_rulings() returns the same entry shape.
+    try:
+        from src.council_registry import recent_rulings
+        rulings_raw = recent_rulings(limit=100)
+    except Exception:
+        rulings_raw = []
 
     cutoff = datetime.now() - timedelta(days=7)
     recent = []
@@ -1711,7 +1896,9 @@ Generate a JSON array (one object per ruling) with:
   "outcome_rating": "success" | "partial" | "mixed" | "failure" | "scandal",
   "faction_impact": str (which faction gained or lost influence and why, 1 sentence)
 
-Output ONLY valid JSON array."""
+Output ONLY valid JSON array.
+
+{_council_canon()}"""
 
     response = await _ask_ollama(prompt, system="You are a gritty political journalist. Output only JSON.", timeout=150)
     m = re.search(r'\[.*\]', response, re.DOTALL)
@@ -1740,6 +1927,24 @@ Output ONLY valid JSON array."""
             f"Re: {topic} ({'PASSED' if passed else 'REJECTED'}) — "
             f"{headline}. {dispatch} {fi}"
         )[:1000]
+
+        # This prompt asks for scandal and corruption by name, then persists the
+        # answer to news_memory where every later generator reads it back. Drop
+        # the individual dispatch that deposes someone rather than the whole
+        # batch -- the other rulings' outcomes are still good.
+        try:
+            from src.canon_guard import check as _canon_check
+            bad = _canon_check(fact)
+            if bad:
+                logger.warning(
+                    "self_learning: council dispatch rejected (%s): %s",
+                    topic[:40], bad[0][:140]
+                )
+                written.append(f"  [rejected — contradicted standing] {headline[:60]}")
+                continue
+        except ImportError:
+            pass
+
         try:
             raw_execute(
                 "INSERT INTO news_memory (facts, news_type, created_at) VALUES (%s, %s, NOW())",
@@ -1762,9 +1967,9 @@ async def _study_archive_interviews() -> str:
         count = archive_expired_interviews()
         if count == 0:
             return "Interview archive: no expired interviews to archive tonight."
-        from src.db_api import get_global_state
-        archive = get_global_state("interview_archive") or []
-        total = len(archive) if isinstance(archive, list) else "?"
+        # Counted off the table, not a parallel JSON list.
+        from src.party_interview import interview_corpus_size
+        total = interview_corpus_size()
         return (
             f"## Interview Archive\n"
             f"Archived {count} expired interview(s) into research corpus. "
@@ -1815,47 +2020,64 @@ async def run_learning_session(discord_client=None):
         _journal(f"ERROR: Agent orchestrator failed: {e}")
 
     # Regular studies continue below
+    # (label, coroutine, skill_name, saves_a_skill)
+    #
+    # The last flag matters. A STUDY produces knowledge the bot can retrieve
+    # later; an ACTION does something to the world and returns a report of what
+    # it did. The three actions at the bottom were being filed into the skill
+    # corpus as if they were knowledge -- and since their reports carry no
+    # `**Keywords:**` header, `score_skill` could never surface them. They were
+    # write-only: three permanently unreachable rows, one of which was the
+    # literal status line "Interview archive: no expired interviews to archive
+    # tonight." stored as campaign knowledge. Reports belong in the journal.
     studies = [
         # CRITICAL FIX: Study failures FIRST to learn from errors and bugs
-        ("failure_analysis",   _study_failure_logs,       "failure_analysis"),
+        ("failure_analysis",   _study_failure_logs,       "failure_analysis", True),
         # World state assessment runs first — guided by LEARNING_PHILOSOPHY
-        ("world_state",        _study_world_state,         "world_assessment"),
+        ("world_state",        _study_world_state,         "world_assessment", True),
         # MODULE QUALITY TRAINING — generates test mission and compares to PDFs
-        ("module_quality_training", study_module_quality,   "module_quality_report"),
-        ("news_memory",        _study_news_memory,        "current_events"),
-        ("mission_patterns",   _study_mission_patterns,   "mission_patterns"),
+        ("module_quality_training", study_module_quality,   "module_quality_report", True),
+        ("news_memory",        _study_news_memory,        "current_events", True),
+        ("mission_patterns",   _study_mission_patterns,   "mission_patterns", True),
         # Mission quality analysis — deep dive into mission health
-        ("mission_quality",    _study_mission_quality,     "mission_quality"),
+        ("mission_quality",    _study_mission_quality,     "mission_quality", True),
         # Mission type variety — generate fresh mission type seeds
-        ("mission_types",      _study_mission_type_variety, "mission_type_ideas"),
+        ("mission_types",      _study_mission_type_variety, "mission_type_ideas", True),
         # Pipeline council — 4 agents review one pipeline type per night
-        ("pipeline_review",    _study_pipeline_type,        "pipeline_review"),
-        # Columbus — reviews maps generated today for prompt/settings quality
-        ("map_quality",        _study_maps_today,           "columbus_map_review"),
-        ("npc_roster",         _study_npc_roster,          "npc_landscape"),
-        ("faction_reputation", _study_faction_reputation,  "faction_standing"),
-        ("conversation_logs",  _study_conversation_logs,   "conversation_insights"),
+        ("pipeline_review",    _study_pipeline_type,        "pipeline_review", True),
+        # Columbus - keeps downloaded map-library tags aligned with gazetteer areas
+        ("map_tagging",        _study_maps_today,           "columbus_map_tagging", True),
+        ("npc_roster",         _study_npc_roster,          "npc_landscape", True),
+        ("faction_reputation", _study_faction_reputation,  "faction_standing", True),
+        ("conversation_logs",  _study_conversation_logs,   "conversation_insights", True),
+        # --- ACTIONS: they change the world, then report. Journal only. ---
         # Generate new ads for places, tourism, faction recruiting, guilds, bards, races
-        ("ad_generation",      _study_ad_generation,        "generated_ads_log"),
+        ("ad_generation",      _study_ad_generation,        "generated_ads_log", False),
         # Write outcome dispatches for last week's council rulings
-        ("council_outcomes",   _study_council_outcomes,     "council_outcomes_log"),
+        ("council_outcomes",   _study_council_outcomes,     "council_outcomes_log", False),
         # Archive expired post-mission interviews into research corpus
-        ("interview_archive",  _study_archive_interviews,   "interview_archive_log"),
+        ("interview_archive",  _study_archive_interviews,   "interview_archive_log", False),
     ]
 
-    results = {"studied": 0, "saved": 0, "deferred": 0, "errors": 0}
+    results = {"studied": 0, "saved": 0, "acted": 0, "deferred": 0, "errors": 0}
 
-    for label, study_func, skill_name in studies:
+    for label, study_func, skill_name, saves_skill in studies:
         deferred_token = _OLLAMA_DEFERRED_REASON.set("")
         try:
-            logger.info(f"🧠 Studying: {label}")
-            _journal(f"Studying: {label}")
+            logger.info(f"🧠 {'Studying' if saves_skill else 'Running'}: {label}")
+            _journal(f"{'Studying' if saves_skill else 'Running'}: {label}")
 
             content = await study_func()
             results["studied"] += 1
             deferred_reason = _OLLAMA_DEFERRED_REASON.get()
 
-            if content:
+            if content and not saves_skill:
+                # An action's report is a record of work done, not knowledge.
+                results["acted"] += 1
+                for line in str(content).splitlines():
+                    if line.strip():
+                        _journal(f"  {line.strip()[:200]}")
+            elif content:
                 saved = _save_learned_skill(content, skill_name)
                 if saved:
                     results["saved"] += 1
@@ -1912,6 +2134,20 @@ def _in_learning_window() -> bool:
     return LEARN_HOUR_START <= now.hour < LEARN_HOUR_END
 
 
+def _heartbeat(ok: bool, note: str = "") -> None:
+    """Stamp loop_heartbeats so the learning loop is visible on the dashboard.
+
+    It ran nightly for months without one: a loop that fires once a day in the
+    small hours and writes only to a journal file is exactly the loop that can
+    die silently for a week before anyone notices.
+    """
+    try:
+        from src.loop_health import record_loop_heartbeat
+        record_loop_heartbeat("self_learning", ok=ok, note=note[:200])
+    except Exception as exc:
+        logger.debug(f"self_learning: heartbeat failed: {exc}")
+
+
 async def self_learning_loop(discord_client=None):
     """
     Background loop that checks every 15 minutes whether we're in the
@@ -1935,7 +2171,9 @@ async def self_learning_loop(discord_client=None):
             try:
                 await run_learning_session(discord_client=discord_client)
                 last_session_date = today
+                _heartbeat(True, "learning session complete")
             except Exception as e:
                 logger.exception(f"🧠 Learning session failed: {e}")
                 _journal(f"SESSION FAILED: {e}")
                 last_session_date = today  # don't retry today
+                _heartbeat(False, f"session failed: {str(e)[:120]}")

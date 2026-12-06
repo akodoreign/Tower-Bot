@@ -393,6 +393,11 @@ async def backfill_one(npc_row: dict) -> bool:
     if actions:
         stats["actions"] = actions
 
+    # Prefer real columns for fields used in trait generation
+    for _col in ("motivation", "role", "oracle_notes"):
+        if npc_row.get(_col) and not data.get(_col):
+            data[_col] = npc_row[_col]
+
     # Traits via Kimi
     traits = await _generate_traits(data)
     if traits:

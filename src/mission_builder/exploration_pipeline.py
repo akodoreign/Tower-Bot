@@ -6,6 +6,7 @@ sewers, forgotten areas, gate entrances/exits, and Tower-generated terrain.
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import asyncio
 import json
@@ -26,9 +27,9 @@ from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_
 OUTPUT_BASE = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
-KEYWORDS = {"exploration", "explore", "survey", "map", "remap", "gate", "sewer", "warrens", "forgotten", "unmapped"}
+KEYWORDS = {"exploration", "explore", "survey", "map", "remap", "gate", "sewer", "warrens", "forgotten", "unmapped",
+            "rift clearance", "rift clear", "rift survey", "rift zone", "rift seal"}
 
 
 def is_exploration_mission(mission_type: str) -> bool:
@@ -114,10 +115,20 @@ def _mission_text(mission: dict) -> str:
 
 def _mission_context(mission: dict) -> Dict[str, Any]:
     text = _mission_text(mission)
+    # Metadata values (faction="Unknown", tier="standard", type="Exploration", ...)
+    # must never be treated as story canon — otherwise placeholders like
+    # "Unknown", "Type", "Tier" leak into briefing/endpoint prose.
+    meta_values = {
+        str(mission.get(k, "")).strip().lower()
+        for k in ("type", "mission_type", "tier", "faction", "status", "difficulty")
+        if mission.get(k)
+    }
+    stop = {"mission", "exploration", "standard", "posted", "unknown", "type",
+            "tier", "patrol", "local", "major", "faction", "difficulty", "reward"} | meta_values
     terms = []
     for match in re.finditer(r"\b[A-Z][A-Za-z0-9'’.-]*(?:\s+[A-Z][A-Za-z0-9'’.-]*){0,4}\b", text):
         term = match.group(0).strip()
-        if term.lower() not in {"mission", "exploration", "standard", "posted"} and term not in terms:
+        if term.lower() not in stop and term not in terms:
             terms.append(term)
     places = re.findall(r"\b(?:gate|sewer|warrens|district|route|map|tower|rift|collapse|sector|street|chamber|ruin)\b", text, flags=re.I)
     stakes = re.findall(r"[^.!?\n]*(?:explore|survey|map|route|hazard|gate|rift|collapse|missing|discover|safe|unmapped)[^.!?\n]*", text, flags=re.I)
@@ -143,7 +154,14 @@ def _specificity_score(plan: Dict[str, Any], context: Dict[str, Any]) -> int:
 def _is_generic_plan(plan: Dict[str, Any], context: Dict[str, Any]) -> bool:
     blob = json.dumps(plan, ensure_ascii=False).lower()
     has_context = bool(context.get("canon_terms") or context.get("places") or context.get("stakes"))
-    return (has_context and _specificity_score(plan, context) < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
+    score = _specificity_score(plan, context)
+    if has_context and score >= 3:
+        # Anchored in mission canon -- markers alone cannot reject it. The
+        # fallback fields merged into partial LLM plans contain some of our own
+        # markers, so a marker hit on an anchored plan is self-poisoning, not
+        # a signal the plan is generic.
+        return False
+    return (has_context and score < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
 
 
 def _is_historical_place(row: Dict[str, Any]) -> bool:
@@ -233,6 +251,19 @@ def _active_rift_seed() -> List[Dict[str, Any]]:
         return data.get("rifts", []) if isinstance(data, dict) else []
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, tokens: int = 2200) -> str:
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -243,7 +274,7 @@ async def _ollama(prompt: str, tokens: int = 2200) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=220.0) as c:
-            r = await c.post(OLLAMA_URL, json={"model": OLLAMA_MODEL, "messages": [{"role": "user", "content": prompt}], "stream": False, "options": {"temperature": 0.86, "num_predict": tokens}})
+            r = await text_post(c, OLLAMA_URL, json={"model": OLLAMA_MODEL, "messages": [{"role": "user", "content": prompt}], "stream": False, "options": {"temperature": 0.86, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)}})
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -267,9 +298,56 @@ def _fallback_plan(subtype: str, area: Dict[str, Any], dcs: Dict[str, int], miss
     canon = ", ".join(mission_context.get("canon_terms", [])[:6]) or title
     _stakes = mission_context.get("stakes") or [f"{area.get('name')} must be mapped well enough to make future movement safe"]
     stake = _stakes[0]
+    # Build 6 DISTINCT survey points so the fallback is not six identical boxes.
+    # HAZARDS has 10 entries; sample without replacement for non-colliding "change" text.
+    _changes = random.sample(HAZARDS, min(6, len(HAZARDS)))
+    while len(_changes) < 6:
+        _changes.append(random.choice(HAZARDS))
+    _point_names = ["The Chalk Gate", "The Sunken Crossing", "The Folded Stair",
+                    "The Quiet Stalls", "The Replaced Yard", "The Last Marker"]
+    _reads = [
+        f"The first stretch of {area.get('name')} looks ordinary until you notice the walls do not line up with the floor.",
+        "Water pools where it should drain, and your own reflection lags a half-second behind you.",
+        "The passage narrows, then opens into a space far larger than the building outside should hold.",
+        "Stalls stand abandoned mid-trade, goods still laid out, the dust on them undisturbed.",
+        "The ground here is new - too clean, too even, as though it was set down only yesterday.",
+        "You can see the exit marker ahead, but the route toward it keeps quietly rearranging.",
+    ]
+    _checks = ["Survival", "Perception", "Investigation", "Survival", "Perception", "Survival"]
+    _dm = [
+        "A chalk mark from a previous survey team is visible on a DC 12 Perception check.",
+        "The reflection lag is a stability artifact; a failed Stability save here disorients for 1 round.",
+        "The oversized space loops back on itself; mapping it correctly needs the navigation check.",
+        "Anything taken from the stalls is gone from the map on the next visit - log it as a hazard.",
+        "This patch is a Tower replacement; the seam is the safest documented anchor point.",
+        "The shifting route is the complication trigger if the party has not hit one already.",
+    ]
+    _setups = [
+        "Mark the spot, sketch the anomaly, and note how the geometry is wrong before moving on.",
+        "Trace the water and your own reflection to time the lag before you commit to the footing.",
+        "Pace the oversized space and chalk a true line through it so it can be mapped.",
+        "Catalogue the abandoned stalls without lifting anything that might vanish from the record.",
+        "Find the seam of the replacement patch and stake it as the safe anchor.",
+        "Read the rearranging route and fix the exit line in chalk before it shifts again.",
+    ]
+    _successes = [
+        "The anomaly is logged cleanly; the safe line through here holds for the rest of the team.",
+        "You time the lag and cross sure-footed; the stability artifact is now a known, mapped hazard.",
+        "The true path through the loop is charted; the next point comes easier (-2 to its DC).",
+        "The stalls are catalogued and flagged; nothing the party needs goes missing.",
+        "The seam is staked as a reliable anchor; the route back is now dependable.",
+        "The exit line is fixed and marked; the party can leave clean whenever they choose.",
+    ]
+    route_log = [
+        {"point": _point_names[i], "change": _changes[i], "read_aloud": _reads[i],
+         "dm_notes": _dm[i], "check": _checks[i], "dc": dcs["navigation"],
+         "setup": _setups[i], "success": _successes[i],
+         "failure": "The route becomes unstable. Navigation DC increases by 2 for subsequent points."}
+        for i in range(6)
+    ]
     return {
         "briefing": f"Map {area.get('name')} in {area.get('district')} while preserving the mission-specific stake around {canon}. The old maps no longer match what stands there.",
-        "endpoint_revelation": f"The route ends by proving what changed around {canon}, not just by walking six points.",
+        "endpoint_revelation": f"The route ends by proving what changed in {area.get('name')} since the last survey - the safe path, the live hazards, and what the Tower replaced - not just by walking six points.",
         "route_decisions": ["mark the safest entry", "choose loud speed or careful survey", "decide which hazard to document first", "protect the exit line", f"resolve the stake: {stake}"],
         "return_standard": "The job is complete when the party can explain the safe route, active hazards, what was discovered, and what follow-up mission is unlocked.",
         "setup": f"Contact NPC waits at the entrance to {area.get('name')} with survey stakes and chalk. Brief the party on the DC profile and give each member one survey stake. The first hazard is visible from the entry point.",
@@ -281,7 +359,7 @@ def _fallback_plan(subtype: str, area: Dict[str, Any], dcs: Dict[str, int], miss
             {"name": "Extraction", "trigger": "All survey points attempted or 4 hours elapsed", "read_aloud": "The entrance is visible - but something has changed since you came through it.", "dm_notes": "Add one final pressure: a watcher, a shifting floor, or a timer. Make the exit feel earned.", "mechanics": f"Navigation DC {dcs['navigation']} to exit cleanly. On failure, 1 hour lost or 1d6 damage.", "outcome": "Party delivers survey data. Follow-up mission unlocks."},
         ],
         "imagery": random.sample(HAZARDS, min(8, len(HAZARDS))),
-        "route_log": [{"point": f"Survey Point {i}", "change": random.choice(HAZARDS), "read_aloud": f"The ground here feels wrong underfoot. Something about this section of {area.get('name')} refuses to stay still.", "dm_notes": "Hidden: a chalk mark from a previous survey team is visible on DC 12 Perception.", "check": "Survival", "dc": dcs["navigation"], "failure": "The route becomes unstable. Navigation DC increases by 2 for subsequent points."} for i in range(1, 7)],
+        "route_log": route_log,
         "hazards": random.sample(HAZARDS, min(5, len(HAZARDS))),
         "deliverables": list(DELIVERABLES),
         "discoveries": ["new resource vein", "sealed gate", "survivor sign", "impossible weather pocket", "trace of a recycled world"],
@@ -374,6 +452,8 @@ Return a JSON object with these EXACT keys:
   "dm_notes": 1-2 sentences DM-only context (what is really happening, hidden clue, or tactical note)
   "check": skill name (e.g. 'Survival', 'Investigation', 'Perception')
   "dc": DC number ({dcs['navigation']})
+  "setup": 1 sentence describing what attempting the check looks like in the fiction here
+  "success": 1 sentence describing what the DM narrates on a successful check (a concrete gain)
   "failure": 1 sentence describing what happens on a failed check
 "hazards": array of 5 hazard strings
 "deliverables": array of 6-8 survey deliverables
@@ -382,7 +462,15 @@ Return a JSON object with these EXACT keys:
 "news_seed": short public bulletin after the mission
 "follow_up": one follow-up mission type string
 Return JSON object only. No markdown, no explanation."""
-    data = _parse_json(await _ollama(prompt, tokens=3200))
+    data = None
+    for attempt in range(3):
+        data = _parse_json(await _ollama(prompt, tokens=3200))
+        if data:
+            break
+        logger.warning(f"[EXPLORATION] LLM returned no usable plan (attempt {attempt + 1}/3) for '{mission.get('title', 'Exploration')}'")
+        await asyncio.sleep(2)
+    if not data:
+        logger.warning("[EXPLORATION] LLM unavailable after retries; using mission-faithful fallback")
     return _normalize_plan(data, subtype, area, dcs, mission)
     if False:
         return {
@@ -406,85 +494,17 @@ Return JSON object only. No markdown, no explanation."""
     }
 
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[EXPLORE] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[EXPLORE] A1111 unavailable after 10 attempts")
-    return False
-
-
 async def _generate_map(subtype: str, area: Dict[str, Any], out_dir: Path) -> Optional[Path]:
     path = out_dir / "exploration_map.png"
-    import re
-    _raw_style = SUBTYPES[subtype]
-    is_dungeon = "dungeon" in _raw_style.lower()
-    _style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', _raw_style, count=1, flags=re.IGNORECASE).strip(', ')
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-    desc = (area.get("description") or "")[:200]
-    parts = [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        _style,
-        f"{area.get('name')} {area.get('district')}",
-        desc,
-        "narrow routes, gates, unstable terrain, marked exits",
-        "high fantasy cyberpunk tower recycling",
-    ]
-    prompt = ", ".join(p for p in parts if p)
-    payload = {"prompt": prompt, "negative_prompt": "characters, people, isometric, perspective, watermark, text", "width": 1024, "height": 1024, "steps": 20, "cfg_scale": 1.0, "sampler_name": "Euler", "seed": -1}
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    max_map_attempts = 10
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            from src.news_feed import a1111_lock
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("exploration_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[EXPLORE] A1111 deferred by resource cop: {decision.reason}")
-                from src.mission_builder.vtt_renderer import save_vtt_battlemap
-                save_vtt_battlemap(path, None, context={"title": area.get("name"), "location": area, "prompt": prompt, "kind": "exploration"})
-                return path
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(path, images[0], context={"title": area.get("name"), "location": area, "prompt": prompt, "kind": "exploration"})
-            logger.info(f"[EXPLORE] Map saved: {path.name}")
-            return path
-        except Exception as e:
-            logger.warning(f"[EXPLORE] Map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[EXPLORE] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-
-    logger.error("[EXPLORE] Map generation failed after 10 attempts — using deterministic fallback")
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    save_vtt_battlemap(path, None, context={"title": area.get("name"), "location": area, "prompt": prompt, "kind": "exploration"})
-    logger.info(f"[EXPLORE] Deterministic VTT map saved: {path.name}")
-    return path
-
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": area.get("faction", "")},
+        path,
+        mission_type="exploration",
+        location_name=area.get("name", ""),
+        district=area.get("district", ""),
+        description=f"{subtype} {area.get('description', '')}",
+    )
 
 def _e(v: Any) -> str:
     import html
@@ -641,6 +661,8 @@ def render_module(mission: dict, subtype: str, area: Dict[str, Any], plan: Dict[
             skill  = _e(pt.get("check") or "Survival")
             dc     = _e(str(pt.get("dc") or dcs["navigation"]))
             fail   = _e(pt.get("failure") or "The route becomes unstable.")
+            setup  = _e(pt.get("setup") or f"Document the change here with a {pt.get('check') or 'Survival'} check before moving on.")
+            succ   = _e(pt.get("success") or "Logged cleanly; the safe route holds and the next point comes easier.")
             point_cards += (
                 f'<div style="border:1px solid #7b1e1e;border-left:5px solid #7b1e1e;border-radius:6px;'
                 f'padding:16px 20px;margin:20px 0;background:#fdf8f0;page-break-inside:avoid;">'
@@ -660,11 +682,17 @@ def render_module(mission: dict, subtype: str, area: Dict[str, Any], plan: Dict[
                 f'<span class="ra-label">Read Aloud</span>{ra}</div>'
                 + (f'<div class="dm-note" style="font-size:13px;padding:8px 12px;margin:6px 0;">'
                    f'<span class="dm-label">DM Note</span>{dn}</div>' if dn else "")
+                + f'<div style="margin-top:10px;font-size:13px;color:#3a2d1a;">'
+                f'<span style="font-family:Arial,sans-serif;font-size:9px;font-weight:700;letter-spacing:.1em;'
+                f'text-transform:uppercase;color:#8a5a1f;">Setup</span><br>{setup}</div>'
                 + f'<div style="display:flex;gap:20px;flex-wrap:wrap;margin-top:10px;font-size:13px;">'
-                f'<div><span style="font-family:Arial,sans-serif;font-size:9px;font-weight:700;'
+                f'<div style="min-width:90px;"><span style="font-family:Arial,sans-serif;font-size:9px;font-weight:700;'
                 f'letter-spacing:.1em;text-transform:uppercase;color:#7b1e1e;">Check</span><br>'
                 f'{skill} DC {dc}</div>'
-                f'<div style="flex:1;"><span style="font-family:Arial,sans-serif;font-size:9px;font-weight:700;'
+                f'<div style="flex:1;min-width:160px;"><span style="font-family:Arial,sans-serif;font-size:9px;font-weight:700;'
+                f'letter-spacing:.1em;text-transform:uppercase;color:#2a6a2a;">On Success</span><br>'
+                f'{succ}</div>'
+                f'<div style="flex:1;min-width:160px;"><span style="font-family:Arial,sans-serif;font-size:9px;font-weight:700;'
                 f'letter-spacing:.1em;text-transform:uppercase;color:#7b1e1e;">On Failure</span><br>'
                 f'{fail}</div></div>'
                 f'<label style="display:block;margin-top:10px;font-family:Arial,sans-serif;font-size:12px;color:#666;">'
@@ -723,6 +751,8 @@ def render_module(mission: dict, subtype: str, area: Dict[str, Any], plan: Dict[
         + dialogue_html
         + "</div>"   # close .page-body
     )
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, faction)
 
 
@@ -780,13 +810,15 @@ async def build_exploration_module(mission: dict, out_dir: Optional[Path] = None
     else:
         plan = _normalize_plan(plan, subtype, area, dcs, mission)
     map_path = None
-    if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on") and await _check_a1111():
+    if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
         map_path = await _generate_map(subtype, area, out_dir)
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="exploration")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Exploration Map")
-    _html = render_module(mission, subtype, area, plan, strength, dcs, map_path, out_dir) + _ms([], [], _mimir_id or "")
+    _html = render_module(mission, subtype, area, plan, strength, dcs, map_path, out_dir)
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    _html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(_html, encoding="utf-8")
     (out_dir / "session.html").write_text(render_session(mission, plan, dcs), encoding="utf-8")
     from src.mission_builder.boxset_utils import component_links, write_component, write_maps_page
@@ -807,8 +839,8 @@ async def build_exploration_module(mission: dict, out_dir: Optional[Path] = None
     index_path = out_dir / "index.html"
     index_path.write_text(index_html, encoding="utf-8")
     try:
-        from src.db_api import raw_execute
-        raw_execute("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="EXPLORATION")
     except Exception as e:
         logger.warning(f"[EXPLORATION] Could not write module_slug: {e}")
     with zipfile.ZipFile(out_dir.parent / f"{out_dir.name}.zip", "w", zipfile.ZIP_DEFLATED) as zf:

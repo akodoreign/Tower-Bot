@@ -45,7 +45,6 @@ MAP_SAMPLER = "DPM++ 2M Karras"
 MAP_LORA    = "<lora:DD_Table_RPG:0.85>"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-GAZETTEER_PATH = PROJECT_ROOT / "campaign_docs" / "city_gazetteer.json"
 AREA_MAPS_DIR  = PROJECT_ROOT / "Webpage" / "area_maps"
 
 # ---------------------------------------------------------------------------
@@ -173,11 +172,14 @@ def _detect_area_style(name: str, description: str) -> str:
 
 def _load_gazetteer() -> dict:
     try:
-        with open(GAZETTEER_PATH, encoding="utf-8") as f:
-            return json.load(f)
+        from src.db_api import raw_query as _rq
+        rows = _rq("SELECT content_json FROM gazetteer LIMIT 1") or []
+        if rows and rows[0].get("content_json"):
+            cj = rows[0]["content_json"]
+            return json.loads(cj) if isinstance(cj, str) else cj
     except Exception as e:
-        logger.error(f"🗺️ area_map: gazetteer load failed: {e}")
-        return {}
+        logger.error(f"🗺️ area_map: gazetteer DB load failed: {e}")
+    return {}
 
 
 def collect_areas_to_map(gaz: dict) -> List[Dict]:
@@ -287,16 +289,12 @@ def build_area_prompt(area: Dict) -> Tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# A1111 call
+# Image call (ComfyUI "map" recipe via src.comfy_client)
 # ---------------------------------------------------------------------------
 
 async def _check_a1111() -> bool:
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
-            r = await c.get(f"{A1111_URL}/sdapi/v1/sd-models")
-            return r.status_code == 200
-    except Exception:
-        return False
+    from src.comfy_client import is_ready
+    return await is_ready()
 
 
 async def _generate_one(area: Dict) -> Optional[Path]:
@@ -322,21 +320,15 @@ async def _generate_one(area: Dict) -> Optional[Path]:
 
     try:
         from src.resource_cop import wait_for_a1111_turn
-        from src.news_feed import a1111_lock, _a1111_lock
-        if _a1111_lock.locked():
-            logger.info(f"🗺️ area_map: A1111 busy, waiting (area={area['area_name']})…")
+        from src.comfy_client import generate
         decision = await wait_for_a1111_turn("area_map", max_wait_seconds=60)
         if not decision.run_now:
-            logger.info(f"area_map: A1111 busy, deferring {area['area_name']}: {decision.reason}")
+            logger.info(f"area_map: ComfyUI unavailable, deferring {area['area_name']}: {decision.reason}")
             return None
 
-        async with a1111_lock:
-            async with httpx.AsyncClient(timeout=A1111_TIMEOUT) as client:
-                resp = await client.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+        data = await generate(payload, label="area_map", checkpoint="map", timeout=A1111_TIMEOUT)
     except Exception as e:
-        logger.error(f"🗺️ area_map: A1111 request failed for {area['area_name']}: {e}")
+        logger.error(f"🗺️ area_map: image request failed for {area['area_name']}: {e}")
         return None
 
     images = data.get("images", [])

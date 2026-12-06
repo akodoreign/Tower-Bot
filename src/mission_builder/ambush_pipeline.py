@@ -25,11 +25,11 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -47,7 +47,6 @@ from src.mission_builder.monster_roster import faction_role_monsters, monster_su
 OUTPUT_BASE = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +396,8 @@ def _pick_location() -> Dict[str, str]:
 
 def _npcs_for_faction(faction: str, limit: int = 8) -> List[Dict]:
     return _db_rows(
-        "SELECT name, faction, role, location, status, data_json FROM npcs "
+        "SELECT name, faction, `rank`, species, role, location, status, "
+        "motivation, quote, secret, oracle_notes, relationships, data_json FROM npcs "
         "WHERE status IN ('alive','injured','undead','doppelganger') "
         "AND faction LIKE %s ORDER BY RAND() LIMIT %s",
         (f"%{faction}%", limit),
@@ -406,7 +406,7 @@ def _npcs_for_faction(faction: str, limit: int = 8) -> List[Dict]:
 
 def _pick_adventurer_party(strength: Dict[str, Any]) -> Optional[Dict]:
     rows = _db_rows(
-        "SELECT party_name, reputation, status, profile_json, members_json "
+        "SELECT party_name, tier, reputation, status, profile_json, members_json "
         "FROM party_profiles WHERE status = 'active' ORDER BY RAND() LIMIT 30"
     )
     usable = []
@@ -425,7 +425,7 @@ def _pick_adventurer_party(strength: Dict[str, Any]) -> Optional[Dict]:
     return {
         "name": row.get("party_name") or profile.get("name") or "Unknown Party",
         "members": profile.get("members") or [],
-        "tier": profile.get("tier") or "Unknown",
+        "tier": row.get("tier") or profile.get("tier") or "Unknown",
         "specialty": profile.get("specialty") or "General contracts",
         "reputation_note": profile.get("reputation_note") or "",
         "level_note": f"Tune as up to party level + 4. Current max PC level: {strength['max_level']}.",
@@ -436,12 +436,25 @@ def _pick_adventurer_party(strength: Dict[str, Any]) -> Optional[Dict]:
 # Generation helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, tokens: int = 1000) -> str:
     payload = {
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
-        "options": {"temperature": 0.85, "num_predict": tokens},
+        "options": {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -454,7 +467,7 @@ async def _ollama(prompt: str, tokens: int = 1000) -> str:
         for attempt in range(3):
             try:
                 async with httpx.AsyncClient(timeout=180.0) as c:
-                    r = await c.post(OLLAMA_URL, json=payload)
+                    r = await text_post(c, OLLAMA_URL, json=payload)
                     r.raise_for_status()
                     return r.json()["message"]["content"].strip()
             except Exception as e:
@@ -666,88 +679,26 @@ Return JSON only:
     if data:
         return data
     return {
-        "contact_speech": f"{roles['hiring']} wants {target['name']} hit before it clears {location['name']}. The guards are {roles['guarding']}. Pick your spot, do the job, and get away clean.",
+        "contact_speech": (lambda: __import__('src.mission_builder.read_aloud_library', fromlist=['scene_read_aloud']).scene_read_aloud("s1", mission_type="bounty", contact=roles.get("hiring","the contact"), faction=roles.get("hiring",""), location=location.get("name","")))(),
         "known_intel": f"The target crosses {location['district']} under {roles['guarding']} protection.",
         "unknowns": "The exact entry route is unknown until the target appears.",
         "debrief_style": "Varies by heat; clean work gets a quiet handoff, messy work gets a colder meeting.",
-        "target_spotted_read_aloud": f"There — {target['name']}, moving through {location['name']} with {roles['guarding']} flanking. This is the moment. Everyone holds until the signal.",
+        "target_spotted_read_aloud": (lambda: __import__('src.mission_builder.read_aloud_library', fromlist=['scene_read_aloud']).scene_read_aloud("s3", mission_type="escort", contact=roles.get("hiring","the contact"), location=location.get("name","")))(),
     }
-
-
-async def _check_a1111() -> bool:
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
-            r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-            return r.status_code == 200
-    except Exception:
-        return False
 
 
 async def _generate_map(map_plan: Dict, location: Dict, roles: Dict[str, str], out_dir: Path) -> Optional[Path]:
     out = out_dir / "ambush_map.png"
-    import re
-    _style = map_plan["prompt"]
-    # Strip SD1.5 LoRA prefix tokens (meaningless to Flux)
-    _style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', _style, count=1, flags=re.IGNORECASE).strip(', ')
-    is_dungeon = "dungeon" in _style.lower() or "Sewer" in map_plan["name"]
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-    positive = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        _style,
-        "multiple visible approach lanes, constricted movement, places for ambushers to hide",
-        f"district: {location.get('district')}, {location.get('type')}",
-        "high fantasy cyberpunk fusion, wealth-stratified city",
-    ]))
-    negative = "characters, people, isometric, perspective, watermark, text"
-    payload = {
-        "prompt": positive,
-        "negative_prompt": negative,
-        "width": 1024,
-        "height": 1024,
-        "steps": 20,
-        "cfg_scale": 1.0,
-        "sampler_name": "Euler",
-        "seed": -1,
-    }
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    try:
-        from src.news_feed import a1111_lock
-        from src.resource_cop import wait_for_a1111_turn
-        decision = await wait_for_a1111_turn("ambush_map", max_wait_seconds=60)
-        if not decision.run_now:
-            logger.info(f"[AMBUSH] A1111 deferred by resource cop: {decision.reason}")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(out, None, context={"title": location.get("name"), "location": location, "prompt": positive, "kind": "ambush street"})
-            return out
-        async with a1111_lock:
-            async with httpx.AsyncClient(timeout=600.0) as c:
-                r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                r.raise_for_status()
-                images = r.json().get("images", [])
-        if not images:
-            raise RuntimeError("A1111 returned no images")
-        from src.mission_builder.vtt_renderer import save_vtt_battlemap
-        save_vtt_battlemap(out, images[0], context={"title": location.get("name"), "location": location, "prompt": positive, "kind": "ambush street"})
-        return out
-    except Exception as e:
-        logger.error(f"[AMBUSH] Map generation failed: {e}")
-        from src.mission_builder.vtt_renderer import save_vtt_battlemap
-        save_vtt_battlemap(out, None, context={"title": location.get("name"), "location": location, "prompt": positive, "kind": "ambush street"})
-        return out
-
-
-# ---------------------------------------------------------------------------
-# HTML
-# ---------------------------------------------------------------------------
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": roles.get("hiring", "")},
+        out,
+        mission_type="ambush",
+        location_name=location.get("name", ""),
+        district=location.get("district", ""),
+        description=f"{map_plan.get('name', '')} {map_plan.get('prompt', '')} {location.get('type', '')}",
+        map_type="sewer" if "sewer" in str(map_plan.get("name", "")).lower() else "",
+    )
 
 def _e(s: Any) -> str:
     import html
@@ -854,7 +805,7 @@ def render_ambush_module(
         f'<p><strong>Hiring:</strong> {_e(roles["hiring"])}<br>'
         f'<strong>Guarding:</strong> {_e(roles["guarding"])}<br>'
         f'<strong>Target/source:</strong> {_e(roles["source"])}<br>'
-        f'<strong>Interference:</strong> {_e(roles.get("interference") or "None")}</p>', "#555")
+        f'<strong>Interference:</strong> {_e(roles.get("interference") or "No third party")}</p>', "#555")
     body += _card("Target",
         f'<p><strong>{_e(target["name"])}</strong> ({_e(target["type"])})</p>'
         f'<p>{_e(target_details.get("description"))}</p>'
@@ -877,6 +828,8 @@ def render_ambush_module(
         '<p><strong>Heat result:</strong> <select><option>Unseen</option><option>Suspected</option><option>Exposed</option><option>Wanted</option></select></p>'
         '<p><strong>Objective:</strong> <select><option>Primary complete</option><option>Primary + bonus complete</option><option>Partial success</option><option>Failed</option></select></p>'
         '<textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Debrief notes..."></textarea>', "#555")
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, roles["hiring"])
 
 
@@ -937,20 +890,33 @@ async def build_ambush_module(mission: dict, out_dir: Optional[Path] = None) -> 
 
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_map(map_plan, location, roles, out_dir)
-        else:
-            logger.warning("[AMBUSH] A1111 not available - skipping map")
+        map_path = await _generate_map(map_plan, location, roles, out_dir)
 
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="ambush")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Ambush Map")
+    # DB-monster guards (role "CR <n> <type>") get real stat blocks in Mimir/DDB;
+    # named faction NPCs are people, not catalog monsters, so those are skipped.
+    _g_enemies = []
+    for _gm in (guard.get("members") or []):
+        _grole = str(_gm.get("role", ""))
+        if _grole.startswith("CR ") and _gm.get("name"):
+            _gparts = _grole.split()
+            _g_enemies.append({
+                "name": _gm["name"],
+                "cr": _gparts[1] if len(_gparts) > 1 else "1",
+                "count": 1,
+                "notes": f"{roles['guarding']} guard - {_gm.get('note', '')}"[:180],
+                "creature_type": " ".join(_gparts[2:]) or "humanoid",
+            })
+    _enriched = await _me(_mimir_id or "", _g_enemies) if _g_enemies else []
     module_html = render_ambush_module(
         mission, roles, target, target_details, guard, location, map_plan,
         briefing, strength, map_path, out_dir,
     )
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms(_enriched, _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_ambush_session(
@@ -1022,8 +988,8 @@ async def build_ambush_module(mission: dict, out_dir: Optional[Path] = None) -> 
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="AMBUSH")
     except Exception as e:
         logger.warning(f"[AMBUSH] Could not write module_slug: {e}")
 

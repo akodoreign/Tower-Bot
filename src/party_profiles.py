@@ -25,7 +25,7 @@ from datetime import datetime
 from typing import Optional, List
 
 from src.log import logger
-from src.db_api import raw_query, raw_execute, db
+from src.db_api import raw_query, raw_execute, db, add_party_history_event
 
 # ---------------------------------------------------------------------------
 # Rank ladder
@@ -151,6 +151,12 @@ def load_profile(name: str) -> Optional[dict]:
         # Prefer profile_json (full profile), fall back to members_json
         profile_data = _parse_json_col(row.get("profile_json")) or _parse_json_col(row.get("members_json"))
         profile_data["name"] = row.get("party_name", name)
+        profile_data["_db_id"] = row.get("id")
+        # Real columns win over blob values
+        if row.get("faction"):   profile_data["faction"]   = row["faction"]
+        if row.get("employer") is not None: profile_data["employer"] = row["employer"] or ""
+        if row.get("tier"):      profile_data["tier"]      = row["tier"]
+        if row.get("reputation") is not None: profile_data["points"] = row["reputation"]
         if row.get("formed_at"):
             profile_data.setdefault(
                 "created_at",
@@ -162,28 +168,53 @@ def load_profile(name: str) -> Optional[dict]:
         return None
 
 
+def _hist_party(profile: dict, body: str) -> None:
+    """Write a party history event to party_history table and keep in-memory list."""
+    name = profile.get("name", "unknown")
+    party_id = profile.get("_db_id") or profile.get("id")
+    if not party_id:
+        row = raw_query("SELECT id FROM party_profiles WHERE party_name = %s LIMIT 1", (name,))
+        if row:
+            party_id = row[0]["id"]
+    if party_id:
+        add_party_history_event(int(party_id), body)
+    profile.setdefault("history", []).append(body)
+
+
 def save_profile(profile: dict) -> None:
     """Save party profile to database (writes both columns for compatibility)."""
     name = profile.get("name", "unknown")
     try:
-        blob = json.dumps(profile, ensure_ascii=False, default=str)
+        # history now lives in party_history table — strip from blob
+        profile_copy = {k: v for k, v in profile.items() if k != "history"}
+        blob = json.dumps(profile_copy, ensure_ascii=False, default=str)
         existing = raw_query(
             "SELECT id FROM party_profiles WHERE party_name = %s LIMIT 1",
             (name,)
         )
+        employer = profile.get("employer") or None
+        tier     = profile.get("tier") or None
         if existing:
             raw_execute(
-                "UPDATE party_profiles SET members_json = %s, profile_json = %s, reputation = %s WHERE party_name = %s",
-                (blob, blob, profile.get("points", 0), name)
+                "UPDATE party_profiles SET members_json=%s, profile_json=%s, reputation=%s, employer=%s, tier=%s WHERE party_name=%s",
+                (blob, blob, profile.get("points", 0), employer, tier, name)
             )
         else:
             db.insert("party_profiles", {
-                "party_name":  name,
+                "party_name":   name,
                 "members_json": blob,
                 "profile_json": blob,
-                "reputation":  profile.get("points", 0),
-                "status":      "active",
+                "reputation":   profile.get("points", 0),
+                "status":       "active",
+                "employer":     employer,
+                "tier":         tier,
             })
+            # Write founding event now that we have an id
+            row = raw_query("SELECT id FROM party_profiles WHERE party_name = %s LIMIT 1", (name,))
+            if row:
+                founding = profile.get("history", [])
+                for entry in (founding if isinstance(founding, list) else []):
+                    add_party_history_event(row[0]["id"], entry)
     except Exception as e:
         logger.error(f"party_profiles save error for {name}: {e}")
 
@@ -356,7 +387,7 @@ async def ensure_profile(name: str) -> dict:
 
 async def generate_all_party_profiles(force: bool = False) -> dict:
     """
-    Iterate over all party names from used_parties.json + existing DB profiles.
+    Iterate over all party names from adventurer_parties table + existing DB profiles.
     Generate profiles for any that don't have one (or all if force=True).
     Returns {total, done, skipped, failed}.
     """
@@ -450,12 +481,11 @@ def apply_party_outcome(name: str, mission_tier: str, success: bool) -> dict:
     profile["tier"] = new_tier
     today = datetime.now().strftime("%Y-%m-%d")
     verb  = "completed" if success else "failed"
-    profile.setdefault("history", []).append(
+    _hist_party(
+        profile,
         f"[{today}] {verb.capitalize()} a {mission_tier}-tier contract. "
         f"Rank: {old_tier}{' → ' + new_tier if shifted else ''} ({profile['points']:+d}/{PARTY_POINTS_TO_SHIFT})"
     )
-    # Keep history trimmed to last 20 entries
-    profile["history"] = profile["history"][-20:]
     save_profile(profile)
 
     return {
@@ -568,15 +598,19 @@ def _rank_bar(pts: int) -> str:
 def format_all_party_ranks() -> str:
     """Formatted string for a /partyranks command embed."""
     try:
-        rows = raw_query("SELECT party_name, members_json FROM party_profiles")
+        rows = raw_query("SELECT party_name, tier, reputation, members_json FROM party_profiles")
         profiles = []
         for row in rows:
             try:
                 data = row.get("members_json", {})
                 if isinstance(data, str):
                     data = json.loads(data)
-                if data.get("name") or row.get("party_name"):
-                    data["name"] = data.get("name") or row.get("party_name")
+                if not isinstance(data, dict):
+                    data = {}
+                data["name"]   = row.get("party_name") or data.get("name", "")
+                data["tier"]   = row.get("tier") or data.get("tier", "Unknown")
+                data["points"] = row.get("reputation") or data.get("points", 0)
+                if data["name"]:
                     profiles.append(data)
             except Exception:
                 pass

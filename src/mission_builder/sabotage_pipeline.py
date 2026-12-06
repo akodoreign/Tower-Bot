@@ -12,11 +12,11 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -33,7 +33,6 @@ from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_
 OUTPUT_BASE = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 
 _SABOTAGE_KEYWORDS = {
@@ -219,15 +218,106 @@ def _pick_faction(factions: List[Dict], avoid: List[str]) -> str:
     return random.choice(names or FALLBACK_FACTIONS)
 
 
+def _pick_blamed_faction(factions: List[Dict], avoid: List[str], owner: str) -> Dict[str, str]:
+    """
+    Pick the most narratively credible faction to frame for the sabotage.
+
+    Priority:
+    1. Declared rival/antagonist of the owner in faction_affiliations
+    2. Hostile-tier or negative-reputation factions from faction_reputation
+    3. Chaotic or evil alignment (CN, CE, NE, LE)
+    4. Any faction not in avoid list
+
+    Returns dict with 'name' and 'reason'.
+    """
+    avoid_lows = {a.lower() for a in avoid if a}
+
+    # 1. Check faction_affiliations for rivals of the owner
+    if owner:
+        try:
+            rival_rows = _db_rows(
+                "SELECT guild_name FROM faction_affiliations "
+                "WHERE faction_name = %s AND affiliation_type IN ('rival', 'antagonist') "
+                "ORDER BY RAND() LIMIT 3",
+                (owner,),
+            )
+            rivals = [r["guild_name"] for r in rival_rows
+                      if r["guild_name"] and r["guild_name"].lower() not in avoid_lows]
+            if rivals:
+                name = random.choice(rivals)
+                return {"name": name, "reason": f"declared rival of {owner} — a natural frame target"}
+        except Exception:
+            pass
+
+    # 2. Hostile-tier or negative reputation from DB
+    try:
+        hostile_rows = _db_rows(
+            "SELECT faction_name, tier, alignment, reputation_score, description "
+            "FROM faction_reputation "
+            "WHERE (tier IN ('Hostile','Enemy') OR reputation_score < -5) "
+            "AND faction_name NOT LIKE '%[%' AND faction_name != 'Unknown' "
+            "ORDER BY reputation_score ASC LIMIT 8"
+        )
+        candidates = [r for r in hostile_rows if r["faction_name"].lower() not in avoid_lows]
+        if candidates:
+            pick = random.choice(candidates)
+            reason = _blame_reason(pick, owner)
+            return {"name": pick["faction_name"], "reason": reason}
+    except Exception:
+        pass
+
+    # 3. Chaotic or evil alignment
+    try:
+        chaotic_rows = _db_rows(
+            "SELECT faction_name, alignment, tier, description FROM faction_reputation "
+            "WHERE alignment LIKE '%Chaotic%' OR alignment LIKE '% Evil%' "
+            "AND faction_name NOT LIKE '%[%' "
+            "ORDER BY RAND() LIMIT 6"
+        )
+        candidates = [r for r in chaotic_rows if r["faction_name"].lower() not in avoid_lows]
+        if candidates:
+            pick = random.choice(candidates)
+            return {"name": pick["faction_name"], "reason": _blame_reason(pick, owner)}
+    except Exception:
+        pass
+
+    # 4. Any valid faction
+    name = _pick_faction(factions, list(avoid_lows))
+    return {"name": name, "reason": "opportunistic frame — they have motive, means, and a reputation for it"}
+
+
+def _blame_reason(faction_row: dict, owner: str) -> str:
+    """Generate a short narrative reason why this faction is plausibly blamed."""
+    name      = faction_row.get("faction_name", "them")
+    tier      = (faction_row.get("tier") or "").lower()
+    alignment = faction_row.get("alignment") or ""
+    desc      = (faction_row.get("description") or "")[:120]
+
+    if tier in ("hostile", "enemy"):
+        return f"{name} is openly hostile — any investigator would consider them first"
+    if "chaotic" in alignment.lower():
+        return f"{name}'s chaotic reputation makes them a credible frame — they're known for disruptive operations"
+    if "evil" in alignment.lower():
+        return f"{name} has known alignment toward harmful methods — an easy sell to Warden investigators"
+    if owner and desc:
+        return f"{name} has documented history relevant to {owner}'s operations"
+    return f"{name} has means and a prior record — plausible to an outside investigator"
+
+
 def _resolve_roles(mission: dict) -> Dict[str, str]:
     factions = _canonical_factions()
     hiring = _canon_name(mission.get("faction") or mission.get("hiring_faction") or "", factions) or _pick_faction(factions, [])
     owner = _canon_name(mission.get("target_faction") or mission.get("owner_faction") or mission.get("opposing_faction") or "", factions) or _pick_faction(factions, [hiring])
     security = _canon_name(mission.get("security_faction") or mission.get("guarding_faction") or owner, factions) or owner
-    blamed = _canon_name(mission.get("blamed_faction") or "", factions)
-    if not blamed and random.random() < 0.35:
-        blamed = _pick_faction(factions, [hiring, owner, security])
-    return {"hiring": hiring, "owner": owner, "security": security, "blamed": blamed}
+
+    blamed_raw = _canon_name(mission.get("blamed_faction") or "", factions)
+    if blamed_raw:
+        blamed = {"name": blamed_raw, "reason": "specified in mission brief"}
+    else:
+        blamed = _pick_blamed_faction(factions, [hiring, owner, security], owner)
+
+    return {"hiring": hiring, "owner": owner, "security": security,
+            "blamed": blamed["name"], "blame_reason": blamed["reason"]}
 
 
 def _pick_subtype(mission: dict) -> str:
@@ -341,12 +431,25 @@ def _target_seed(mission: dict, subtype: str, place: Dict[str, Any], roles: Dict
     }
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, tokens: int = 1000) -> str:
     payload = {
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
-        "options": {"temperature": 0.85, "num_predict": tokens},
+        "options": {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -357,7 +460,7 @@ async def _ollama(prompt: str, tokens: int = 1000) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=180.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -404,6 +507,10 @@ def _normalize_plan(data: Optional[dict], roles: Dict[str, str], target: Dict[st
 
 
 async def _generate_plan(mission: dict, subtype: str, roles: Dict[str, str], target: Dict[str, Any], place: Dict[str, Any], detector: Dict[str, str], strength: Dict[str, Any]) -> Dict[str, Any]:
+    blamed        = roles.get("blamed", "")
+    blame_reason  = roles.get("blame_reason", "")
+    blamed_block  = f"Blamed faction: {blamed} ({blame_reason})" if blamed else "Blamed faction: none — clean job, no frame"
+
     prompt = f"""Write a D&D sabotage mission plan.
 
 Subtype: {SUBTYPES[subtype]['label']}
@@ -411,6 +518,7 @@ Hiring faction: {roles['hiring']}
 Target owner: {roles['owner']}
 Security faction: {roles['security']}
 Faction flavor: {FACTION_FLAVOR.get(roles['hiring'], 'practical sabotage')}
+{blamed_block}
 Target: {target['name']}
 Target detail: {target['detail']}
 Place: {place.get('name')} in {place.get('district')}
@@ -433,7 +541,15 @@ Return JSON only:
   "catastrophic_failure": "rare but possible failure event",
   "debrief": "where/how debrief happens and how heat changes it"
 }}"""
-    data = _parse_json(await _ollama(prompt, tokens=1200))
+    data = None
+    for attempt in range(3):
+        data = _parse_json(await _ollama(prompt, tokens=1200))
+        if data:
+            break
+        logger.warning(f"[SABOTAGE] LLM returned no usable plan (attempt {attempt + 1}/3)")
+        await asyncio.sleep(2)
+    if not data:
+        logger.warning("[SABOTAGE] LLM unavailable after retries; using mission-faithful fallback")
     return _normalize_plan(data, roles, target, place)
 
 
@@ -448,88 +564,17 @@ def _map_plan(subtype: str) -> Dict[str, Any]:
     return {"prompt": base["map_prompt"], "points": points}
 
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[SABOTAGE] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[SABOTAGE] A1111 unavailable after 10 attempts")
-    return False
-
-
 async def _generate_map(subtype: str, place: Dict[str, Any], roles: Dict[str, str], out_dir: Path) -> Optional[Path]:
     out = out_dir / "sabotage_map.png"
-    import re
-    plan = _map_plan(subtype)
-    _raw_style = plan["prompt"]
-    is_dungeon = "dungeon" in _raw_style.lower()
-    _style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', _raw_style, count=1, flags=re.IGNORECASE).strip(', ')
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-    positive = ", ".join([
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        _style,
-        "clean tactical layout, obvious access points, patrol space, target area, escape exits",
-        f"location: {place.get('name')} in {place.get('district')}",
-        f"security faction flavor: {roles['security']}",
-        "high fantasy cyberpunk fusion",
-    ])
-    negative = "characters, people, isometric, perspective, watermark, text"
-    payload = {
-        "prompt": positive,
-        "negative_prompt": negative,
-        "width": 1024,
-        "height": 1024,
-        "steps": 20,
-        "cfg_scale": 1.0,
-        "sampler_name": "Euler",
-        "seed": -1,
-    }
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    from src.news_feed import a1111_lock
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    _map_ctx = {"title": place.get("name"), "location": place, "prompt": positive, "kind": "sabotage interior facility"}
-    for map_attempt in range(1, 11):
-        try:
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("sabotage_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[SABOTAGE] A1111 deferred by resource cop: {decision.reason}")
-                save_vtt_battlemap(out, None, context=_map_ctx)
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            save_vtt_battlemap(out, images[0], context=_map_ctx)
-            return out
-        except Exception as e:
-            backoff = min(30 * map_attempt, 120)
-            logger.warning(f"[SABOTAGE] Map generation attempt {map_attempt}/10 failed: {e} — retrying in {backoff}s…")
-            if map_attempt < 10:
-                await asyncio.sleep(backoff)
-    logger.error("[SABOTAGE] Map generation failed after 10 attempts — using deterministic fallback")
-    save_vtt_battlemap(out, None, context=_map_ctx)
-    return out
-
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": roles.get("hiring", "") or roles.get("security", "")},
+        out,
+        mission_type="sabotage",
+        location_name=place.get("name", ""),
+        district=place.get("district", ""),
+        description=f"{subtype} {place.get('description', '')} {roles.get('security', '')}",
+    )
 
 def _e(s: Any) -> str:
     import html
@@ -568,6 +613,88 @@ def _table(rows: List[tuple]) -> str:
     return f'<table style="width:100%;border-collapse:collapse;font-size:13px;"><tbody>{body}</tbody></table>'
 
 
+def _execution_checks(strength: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Rogue execution beats for the sabotage run: infiltrate, defeat the
+    protection, plant/rig, cover it, escape, survive the trigger. DCs scale."""
+    base = 12 + max(0, (int(strength.get("avg_level", 5)) - 3) // 2)
+    return [
+        {"phase": "Reach the target", "skill": "Stealth", "dc": base,
+         "setup": "Get to the device, structure, or supply unseen by the detector's people.",
+         "success": "In position with the scene calm and your timing intact.",
+         "failure": "A near-sighting burns time and raises heat before you even start."},
+        {"phase": "Bypass the protection", "skill": "Thieves' Tools / Sleight of Hand", "dc": base + 1,
+         "setup": "Defeat the lock, ward, seal, or guard-mechanism shielding the target.",
+         "success": "The protection is open and re-secured; no trace you were here.",
+         "failure": "It resists or trips -- a soft alarm, lost time, or a fail-safe begins to arm."},
+        {"phase": "Apply the sabotage", "skill": "Sleight of Hand (or fitting tool)", "dc": base + 2,
+         "setup": "Plant, rig, swap, or weaken the target so it fails when and how you want.",
+         "success": "The sabotage is set clean and will trigger on your terms.",
+         "failure": "The work is sloppy -- it triggers early/late, or is obvious on inspection."},
+        {"phase": "Reset the scene", "skill": "Sleight of Hand / Deception", "dc": base,
+         "setup": "Leave everything looking untouched so no one looks closer until it is too late.",
+         "success": "Nothing seems wrong; discovery is delayed well past your exit.",
+         "failure": "A detail is off; an alert detector may spot the tampering early."},
+        {"phase": "Escape", "skill": "Stealth / Athletics", "dc": base + 1,
+         "setup": "Clear the site and break any line of sight before the trigger lands.",
+         "success": "Gone clean; no one can place the party at the scene.",
+         "failure": "Pursuit or a witness -- the party is tied to the sabotage."},
+        {"phase": "Survive the trigger timing", "skill": "Dexterity (Initiative) / Acrobatics", "dc": base + 2,
+         "setup": "Be clear of the blast/collapse/reaction radius when the sabotage fires.",
+         "success": "The party is well clear when it goes; clean and deniable.",
+         "failure": "Caught in the edge of it -- damage, exposure, or a chaotic public mess."},
+    ]
+
+
+def _execution_table(beats: List[Dict[str, Any]]) -> str:
+    head = (
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        '<tr>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Phase</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;white-space:nowrap;">Check</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Setup</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">On Success</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">On Failure</th>'
+        '</tr>'
+    )
+    rows = "".join(
+        f'<tr style="border-bottom:1px solid #e0d8c0;">'
+        f'<td style="padding:6px 8px;font-weight:bold;vertical-align:top;">{_e(b["phase"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;white-space:nowrap;">{_e(b["skill"])} DC {b["dc"]}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;">{_e(b["setup"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;color:#2a6a2a;">{_e(b["success"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;color:#7b1e1e;">{_e(b["failure"])}</td>'
+        f'</tr>'
+        for b in beats
+    )
+    return head + rows + "</table>"
+
+
+# Party-support options for the non-rogue crew (2024 / D&D 5.5e accurate).
+SABOTAGE_CREW_SUPPORT = [
+    ("Bard -- Bardic Inspiration & misdirection",
+     "Bonus action: give the saboteur a Bardic Inspiration die (d6/d8/d10/d12 by level) to add to the Sleight of Hand or Thieves' Tools check -- usable after the d20 is rolled, before the result. Or hold the detector's people with a Charisma (Performance) check while the rig goes in."),
+    ("Cleric or Druid -- Guidance",
+     "Guidance (cantrip, Concentration up to 1 min): +1d4 to one ability check -- spend it on bypassing the protection or planting the charge cleanly."),
+    ("Druid or Ranger -- Pass Without Trace",
+     "2nd-level spell, Concentration up to 1 hour: each chosen creature within 30 ft gains +10 to Dexterity (Stealth) checks and can't be tracked nonmagically -- covers reaching the target and the escape after."),
+    ("Wizard -- Silence / Mage Hand / Knock",
+     "Silence (2nd, Concentration): a 20-ft sphere of no sound over the work -- tool noise, a snapped seal, and any alarm bell go mute (and it blocks Verbal spell components). Mage Hand (cantrip, 30 ft, up to 10 lb, can't activate magic items): place or trip a device from cover. Knock (2nd): opens a stubborn lock fast, but the boom carries 300 ft -- only when timing beats stealth."),
+    ("Sorcerer -- Subtle Spell",
+     "Subtle Spell metamagic (1 sorcery point): cast with no Verbal or Somatic components -- rig or charm while standing in plain sight, with no tell that a spell was cast."),
+    ("Fighter, Barbarian, or anyone -- Help & diversion",
+     "Help action (Assist an Ability Check): if you are proficient with the same skill or tool the saboteur is using (Thieves' Tools, Sleight of Hand, Stealth), they gain Advantage on that check before your next turn. Off the work, a staged accident or argument (Charisma (Deception/Performance) or Strength (Athletics)) pulls the detector's eyes the wrong way for a round or two; or hold the exit so the getaway stays open."),
+]
+
+
+def _crew_support_html(options: List[tuple]) -> str:
+    return "".join(
+        f'<div style="border-left:3px solid #6b3fa0;padding:8px 12px;margin:6px 0;background:#f7f4fc;">'
+        f'<div style="font-weight:bold;color:#5a2d8a;">{_e(who)}</div>'
+        f'<div style="font-size:13px;margin-top:2px;">{_e(text)}</div></div>'
+        for who, text in options
+    )
+
+
 def render_sabotage_module(
     mission: dict,
     subtype: str,
@@ -593,7 +720,8 @@ def render_sabotage_module(
         ("Hiring", roles["hiring"]),
         ("Target owner/source", roles["owner"]),
         ("Security", roles["security"]),
-        ("Possible blamed faction", roles.get("blamed") or "None"),
+        ("Blamed faction", roles.get("blamed") or "None assigned"),
+        ("Why they're blamed", roles.get("blame_reason") or "DM choice"),
         ("Hiring flavor", FACTION_FLAVOR.get(roles["hiring"], "practical sabotage")),
     ]), "#555")
     body += _card("Target And Trigger", _table([
@@ -601,17 +729,21 @@ def render_sabotage_module(
         ("Target", target["name"]),
         ("Location", f"{place.get('name')} - {place.get('district')}"),
         ("Fake source", target.get("fake_source")),
-        ("Fake type", target.get("fake_type") or "None"),
+        ("Fake type", target.get("fake_type") or "N/A"),
         ("Trigger timing", target["trigger"]),
         ("Likely detector", f"{detector['name']} - {detector['role']} ({detector['faction']})"),
     ]) + f'<h3>Detection Pressures</h3><ul>{pressures}</ul>', "#7b1e1e")
     body += _card("Resolution", f'<p><strong>{_e(SUBTYPES[subtype]["resolution"])}</strong></p><ol>{steps}</ol><p><strong>Objective:</strong> {_e(plan["objective"])}</p><p><strong>Bonus:</strong> {_e(plan["bonus"])}</p>', "#8a5a1f")
+    body += _card("Execution Checks - Rogue Work", _execution_table(_execution_checks(strength)) + "<p style='font-size:12px;color:#666;margin-top:6px;'>The sabotage spine: each phase is a skill check with its own setup and success/failure. Failures usually feed the progress track and heat rather than ending the run outright.</p>", "#8a5a1f")
+    body += _card("Crew Support - How the Rest of the Party Helps", _crew_support_html(SABOTAGE_CREW_SUPPORT) + "<p style='font-size:12px;color:#666;margin-top:6px;'>2024-rules ways non-rogue members buy advantage, silence, or a clean getaway for the saboteur.</p>", "#6b3fa0")
     body += _card("Maps", _map_html(map_path, subtype, out_dir, fc, dm=False) + _map_html(map_path, subtype, out_dir, fc, dm=True), fc)
     body += _card("Outcome Ladder", outcomes, "#555")
     body += _card("Heat / Anonymity", heat, "#7b1e1e")
     body += _card("Consequences", f'<p><strong>Immediate:</strong> {_e(plan["immediate_effect"])}</p><p><strong>Ripple:</strong> {_e(plan["ripple_effect"])}</p><p><strong>Catastrophic failure:</strong> {_e(plan["catastrophic_failure"])}</p>', "#3a6898")
     body += _card("Debrief", f'<p>{_e(plan["debrief"])}</p><p><strong>Trigger result:</strong> <select><option>Works at trigger</option><option>Discovered before trigger</option><option>Partial disruption</option><option>Loud failure</option><option>Catastrophic failure</option></select></p><p><strong>Heat:</strong> <select><option>Unseen</option><option>Suspected</option><option>Exposed</option><option>Wanted</option></select></p><textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Debrief notes..."></textarea>', "#2a6a2a")
-    return _page(title, body, roles["hiring"])
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
+    return _page(title, body, roles["hiring"], mission_id=mission.get("id"))
 
 
 def render_sabotage_session(mission: dict, subtype: str, roles: Dict[str, str], target: Dict[str, Any], plan: Dict[str, Any], strength: Dict[str, Any], map_path: Optional[Path], out_dir: Path) -> str:
@@ -623,7 +755,7 @@ def render_sabotage_session(mission: dict, subtype: str, roles: Dict[str, str], 
     body += _card("Map", _map_html(map_path, subtype, out_dir, fc, dm=False), fc)
     body += _card("Steps", f'<ol>{steps}</ol>', "#8a5a1f")
     body += _card("Result", '<p><strong>Trigger result:</strong> <select><option>Works</option><option>Discovered early</option><option>Partial</option><option>Failed</option><option>Catastrophic</option></select></p><p><strong>Escaped:</strong> <input type="checkbox"></p><p><strong>Anonymous:</strong> <input type="checkbox"></p><textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Notes..."></textarea>', "#2a6a2a")
-    return _page(title, body, roles["hiring"])
+    return _page(title, body, roles["hiring"], mission_id=mission.get("id"))
 
 
 def _safe_filename(text: str, maxlen: int = 50) -> str:
@@ -650,17 +782,15 @@ async def build_sabotage_module(mission: dict, out_dir: Optional[Path] = None) -
 
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_map(subtype, place, roles, out_dir)
-        else:
-            logger.warning("[SABOTAGE] A1111 not available - skipping map")
+        map_path = await _generate_map(subtype, place, roles, out_dir)
 
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="sabotage")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Sabotage Map")
     module_html = render_sabotage_module(mission, subtype, roles, target, place, detector, plan, strength, map_path, out_dir)
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_sabotage_session(mission, subtype, roles, target, plan, strength, map_path, out_dir)
@@ -733,8 +863,8 @@ async def build_sabotage_module(mission: dict, out_dir: Optional[Path] = None) -
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="SABOTAGE")
     except Exception as e:
         logger.warning(f"[SABOTAGE] Could not write module_slug: {e}")
 

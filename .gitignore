@@ -182,3 +182,14 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 Pipfile*
+
+# Local Tower deployments: don't publish campaign state or service backups.
+/backups/
+/campaign_docs/*
+!/campaign_docs/README.md
+/character_memory/
+/src/character_memory/
+/nudge_state/
+/src/nudge_state/
+/control_panel/state.json
+/.chrome_ddb_profile/

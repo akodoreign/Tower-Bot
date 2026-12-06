@@ -59,19 +59,12 @@ async def generate_round_module(
     opp_detail = ""
     if opponent.get("entry_type") == "npc":
         rows = raw_query(
-            "SELECT role, data_json FROM npcs WHERE name = %s LIMIT 1",
+            "SELECT role, motivation, secret FROM npcs WHERE name = %s LIMIT 1",
             (opponent["name"],),
         ) or []
         if rows:
-            import json as _json
-            role = (rows[0].get("role") or "")[:120]
-            dj   = {}
-            if rows[0].get("data_json"):
-                try:
-                    dj = _json.loads(rows[0]["data_json"]) if isinstance(rows[0]["data_json"], str) else rows[0]["data_json"]
-                except Exception:
-                    pass
-            motivation = dj.get("motivation") or dj.get("secret") or ""
+            role       = (rows[0].get("role") or "")[:120]
+            motivation = rows[0].get("motivation") or rows[0].get("secret") or ""
             opp_detail = f"{role}. {motivation}".strip(". ")
 
     # Build phase table for prompt

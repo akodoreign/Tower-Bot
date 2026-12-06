@@ -11,6 +11,7 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
@@ -32,6 +33,19 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
 # Ollama call
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output).
+    Only raises; capped at 32k. Local to this module by the no-shared-helpers
+    rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ask(prompt: str, system: str = "", timeout: int = 120) -> str:
     messages = []
     if system:
@@ -46,12 +60,12 @@ async def _ask(prompt: str, system: str = "", timeout: int = 120) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=timeout) as c:
-            r = await c.post(OLLAMA_URL, json={
+            r = await text_post(c, OLLAMA_URL, json={
                 "model":   OLLAMA_MODEL,
                 "messages": messages,
                 "stream":  False,
                 "think":   False,
-                "options": {"num_predict": 1800, "temperature": 0.75},
+                "options": {"num_predict": 1800, "temperature": 0.75, "num_ctx": _fit_ctx(system + prompt, 1800)},
             })
             return r.json().get("message", {}).get("content", "").strip()
     except Exception as e:
@@ -736,3 +750,447 @@ async def patch_leaving_sections(module_html_path: Path, ctx: Dict) -> bool:
     except Exception as e:
         logger.error(f"[dialogs] patch_leaving_sections failed: {e}")
         return False
+
+
+# ---------------------------------------------------------------------------
+# Module-level dialog injection — works for ANY pipeline's module.html.
+# Adds one named-NPC-voiced "Table Talk" section (player triggers + NPC
+# reactions, visual clues, leaving-the-scene). Self-contained inline styles so
+# it renders regardless of which pipeline's CSS is present. Idempotent: skips
+# modules that already carry per-scene dialog blocks (e.g. published_pipeline).
+# Uses the local model when available, a deterministic NPC-voiced fallback when
+# the resource cop defers Ollama under batch load.
+# ---------------------------------------------------------------------------
+
+def _npc_context(mission: Dict) -> Dict:
+    """Look up the mission's contact + opposing faction for voiced dialog."""
+    # Missions frequently carry the literal STRING "None" in opposing_faction
+    # (legacy board data / templates) -- treat it like empty so dialog never
+    # says "Ask about None".
+    _opp = (mission.get("opposing_faction") or "").strip()
+    if _opp.lower() in ("none", "n/a", "unknown", "null", "tbd"):
+        _opp = ""
+    ctx = {
+        "contact_name":       (mission.get("contact") or "").strip() or "your contact",
+        "contact_role":       "",
+        "contact_quote":      "",
+        "contact_faction":    (mission.get("faction") or "").strip() or "the faction",
+        "antagonist_faction": _opp or "the opposition",
+    }
+    # Cast a REAL npcs row and carry their whole dossier. The old path did an
+    # exact-name get_npc() on a free-text string like "Guild Liaison Varek at
+    # Ironhold Outpost", matched nothing, and left the model improvising for a
+    # person with no past -- which is why the dialog read dry.
+    try:
+        from src.npc_dossier import cast_mission_contact, dossier_block
+
+        row = cast_mission_contact(mission)
+        if row:
+            ctx["contact_name"]  = str(row.get("name") or ctx["contact_name"])
+            ctx["contact_role"]  = str(row.get("rank") or row.get("role") or "").strip()[:80]
+            ctx["contact_quote"] = str(row.get("quote") or "").strip()[:160]
+            if row.get("faction"):
+                ctx["contact_faction"] = str(row["faction"]).strip()
+            ctx["dossier"] = dossier_block(mission, row)
+            logger.info(f"[dialogs] cast {ctx['contact_name']!r} "
+                        f"({len(ctx['dossier'])} chars of dossier)")
+    except Exception as e:
+        logger.debug(f"[dialogs] NPC casting skipped: {e}")
+    return ctx
+
+
+def _module_grounding(module_html: str, limit: int = 1400) -> str:
+    """Pull briefing + read-aloud text from a module to ground the dialog."""
+    chunks: List[str] = []
+    bm = re.search(r'[Bb]riefing.*?</div>\s*<div[^>]*>(.*?)</div>', module_html, re.DOTALL)
+    if bm:
+        chunks.append(_strip_tags(bm.group(1)))
+    for m in re.finditer(r'class="read-aloud"[^>]*>(.*?)</div>', module_html, re.DOTALL):
+        chunks.append(_strip_tags(m.group(1)))
+        if sum(len(c) for c in chunks) > limit:
+            break
+    text = " ".join(c for c in chunks if c).strip()
+    return text[:limit]
+
+
+def _build_module_dialog_prompt(mission: Dict, npc: Dict, grounding: str) -> str:
+    title   = mission.get("title", "the mission")
+    contact = npc["contact_name"]
+    crole   = f" ({npc['contact_role']})" if npc["contact_role"] else ""
+    cvoice  = f' That NPC tends to speak like this: "{npc["contact_quote"]}"' if npc["contact_quote"] else ""
+    faction = npc["contact_faction"]
+    foe     = npc["antagonist_faction"]
+    dossier = npc.get("dossier") or ""
+    dossier_section = (
+        f"\nWHO YOU ARE PLAYING\n{dossier}\n"
+        if dossier else
+        f"\nPrimary NPC the party deals with: {contact}{crole}.{cvoice}\n"
+    )
+
+    return f"""Mission: "{title}" (employer: {faction}; opposing side: {foe}).
+{dossier_section}
+What happens in this module: {grounding}
+
+Write table-ready dialog the DM can run when players interact during THIS mission.
+Voice every NPC response as a NAMED speaker -- use {contact} for the employer/contact,
+and name {foe} for the opposing side.
+
+PLAY THE PERSON, NOT THE QUEST-GIVER. This is the difference between dialog a table
+remembers and dialog it skims. {contact} is not an information dispenser; they want
+something, they are protecting something, and this job costs them personally. Use the
+dossier above -- their history, their ties, what the world just did to their faction --
+as the material every line is made of. Reference a specific person, place, or past
+event from it rather than speaking in generalities. Never state their secret outright;
+let it pull on what they say and refuse to say.
+
+Across the 12 beats, you MUST include:
+  - one beat where {contact} deflects a question because the honest answer would cost
+    them something specific from the dossier
+  - one beat where their guard drops -- a moment of warmth, grief, humour, or plain
+    exhaustion that shows the person under the role
+  - one beat where what they SAY and what they WANT visibly disagree, and a DC for the
+    party to catch it
+  - one beat that lands on a named individual from their relationships or history --
+    someone they miss, resent, owe, or fear
+  - one beat where the party can hurt them by being careless, and one where kindness or
+    patience gets them further than a check would
+
+Concrete over abstract every time. "The Choir took my brother" beats "the opposition is
+dangerous". Short lines. Let them stop mid-sentence. Let them be wrong about something.
+
+Output valid JSON only, no markdown:
+{{
+  "dialogs": [
+    {{"trigger": "If players ask/do X", "response": "<named NPC> says or does Y (include a DC or mechanic where useful)"}}
+    -- exactly 12 entries, each a distinct beat, together covering the required beats above
+       plus the practical ground: the real reason behind the job, pay, what is withheld,
+       {foe}, what happens on failure, and refusing or walking away
+  ],
+  "visual_clues": [
+    {{"element": "specific thing seen/heard/smelled", "detail": "what it reveals and why it matters"}}
+    -- exactly 5
+  ],
+  "leaving_the_scene": {{
+    "mood": "one sentence tone as they leave",
+    "direction": "one concrete sentence: where they go next",
+    "departure_options": ["one atmospheric exit", "a second with a different feel", "a third for parties who linger"],
+    "lingers": "one vivid sensory detail that follows them"
+  }}
+}}"""
+
+
+def _fallback_module_dialog(mission: Dict, npc: Dict) -> Dict:
+    """Deterministic, NPC-voiced dialog when the model is unavailable."""
+    c   = npc["contact_name"]
+    fac = npc["contact_faction"]
+    foe = npc["antagonist_faction"]
+    dialogs = [
+        {"trigger": f"Press {c} for the real reason behind the job",
+         "response": f"{c} gives a partial truth; a DC 14 Insight reveals {fac} stands to lose face if this leaks."},
+        {"trigger": "Haggle for more pay",
+         "response": f"{c} will not move on coin but offers a {fac} favour or gear instead (DC 13 Persuasion to sweeten it)."},
+        {"trigger": "Ask what they are not telling you",
+         "response": f"{c} admits {foe} is more involved than the briefing let on -- the job is riskier than posted."},
+        {"trigger": f"Threaten or intimidate {c}",
+         "response": f"{c} does not rattle (DC 16 Intimidation); push too hard and {fac} marks the party as a liability."},
+        {"trigger": f"Ask about {foe}",
+         "response": f"{c} sketches {foe}'s strength and one weakness to exploit (DC 12 relevant knowledge for specifics)."},
+        {"trigger": "Ask who else was hired",
+         "response": f"{c} is cagey; a rival crew may be working the same job (DC 13 Insight to confirm)."},
+        {"trigger": "Ask what happens if the party fails",
+         "response": f"{c} is blunt: {fac} eats the loss and the party's standing drops -- and {foe} grows bolder."},
+        {"trigger": "A social check fails badly",
+         "response": f"{c} turns terse and withholds one useful detail until the party proves itself."},
+        {"trigger": "Refuse the job or try to walk away",
+         "response": f"{c} lets them go, but {fac}'s standing with the party drops and the offer may not return."},
+        {"trigger": "Try a creative or unexpected approach",
+         "response": f"{c} is intrigued; a clever pitch (DC 13 of the fitting skill) earns a small edge going in."},
+    ]
+    visual_clues = [
+        {"element": f"How {c} carries themselves", "detail": "Signals how serious and well-resourced this job really is."},
+        {"element": "The state of the meeting place", "detail": f"Hints at {fac}'s current fortunes and how secret this contract is."},
+        {"element": f"What {c} keeps glancing at", "detail": "Betrays the real pressure behind the job -- a deadline, a watcher, or a debt."},
+        {"element": f"A detail tied to {foe}", "detail": "A token, mark, or rumour foreshadowing the opposition's involvement."},
+        {"element": "Something the briefing left out", "detail": "A DC 13 Perception catches an inconsistency worth questioning."},
+    ]
+    leaving = {
+        "mood": f"The party should leave weighing how much {c} actually told them.",
+        "direction": "They head toward the job's first location with the contract's terms fresh.",
+        "departure_options": [
+            f"They leave clean, {c}'s warning still in their ears.",
+            "They linger to press one more question and catch a half-answer.",
+            "They exit fast, already arguing over who to trust.",
+        ],
+        "lingers": f"The exact phrasing of {c}'s last warning.",
+    }
+    return {"dialogs": dialogs, "visual_clues": visual_clues, "leaving_the_scene": leaving}
+
+
+def _render_dialog_inline(data: Dict, npc: Dict) -> str:
+    """Self-contained, inline-styled dialog section (portable across layouts)."""
+    dialogs = [d for d in data.get("dialogs", []) if d.get("trigger") and d.get("response")]
+    clues   = [c for c in data.get("visual_clues", []) if c.get("element") and c.get("detail")]
+    leaving = data.get("leaving_the_scene") or {}
+    if not dialogs and not clues:
+        return ""
+
+    contact = _esc(npc.get("contact_name", "the contact"))
+    parts = [
+        '<div style="margin:22px 0;border-top:3px solid #6b3fa0;padding-top:14px;">',
+        f'<h2 style="color:#6b3fa0;margin:0 0 4px;">Table Talk -- Dialog &amp; NPC Reactions</h2>',
+        f'<div style="font-size:12px;color:#666;margin-bottom:10px;">Voiced for {contact} and the factions in play. Improvise around these; keep the named voices consistent.</div>',
+    ]
+    if dialogs:
+        rows = "".join(
+            f'<tr>'
+            f'<td style="padding:6px 10px;border-bottom:1px solid #e0d4f0;font-style:italic;color:#3a2060;vertical-align:top;width:42%;">{_esc(d["trigger"])}</td>'
+            f'<td style="padding:6px 10px;border-bottom:1px solid #e0d4f0;color:#1a1208;vertical-align:top;">{_esc(d["response"])}</td>'
+            f'</tr>'
+            for d in dialogs
+        )
+        parts.append(
+            '<div style="border:1px solid #8a6abf;border-left:5px solid #6b3fa0;border-radius:6px;padding:12px 16px;margin:12px 0;background:#f7f4fc;">'
+            '<table style="width:100%;border-collapse:collapse;font-size:14px;">'
+            '<thead><tr>'
+            '<th style="background:#6b3fa0;color:#fff;text-align:left;padding:6px 10px;font-size:12px;">If players ask / do...</th>'
+            '<th style="background:#6b3fa0;color:#fff;text-align:left;padding:6px 10px;font-size:12px;">NPC or world responds...</th>'
+            '</tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>'
+        )
+    if clues:
+        items = "".join(
+            f'<li style="margin:5px 0;"><strong style="color:#1a4a1a;">{_esc(c["element"])}</strong> -- {_esc(c["detail"])}</li>'
+            for c in clues
+        )
+        parts.append(
+            '<div style="border:1px solid #5a8a5a;border-left:5px solid #2a6a2a;border-radius:6px;padding:12px 16px;margin:12px 0;background:#f1f8f1;">'
+            '<div style="font-weight:bold;color:#2a5a2a;font-size:11px;letter-spacing:2px;text-transform:uppercase;margin-bottom:6px;">Visual Clues &amp; Sensory Details</div>'
+            f'<ul style="margin:0;padding-left:18px;font-size:14px;">{items}</ul></div>'
+        )
+    if leaving.get("mood") or leaving.get("direction"):
+        deps = leaving.get("departure_options") or leaving.get("travel_options") or []
+        dep_items = "".join(f'<li style="margin:4px 0;">{_esc(x)}</li>' for x in deps if x)
+        parts.append(
+            '<div style="border:1px solid #c8861a;border-left:5px solid #b8621a;border-radius:6px;padding:12px 16px;margin:12px 0;background:#fff8ee;font-size:14px;">'
+            '<div style="font-weight:bold;color:#8a4a10;font-size:11px;letter-spacing:2px;text-transform:uppercase;margin-bottom:8px;">Leaving the Scene</div>'
+            + (f'<div style="margin:4px 0;"><strong>Mood:</strong> {_esc(leaving.get("mood",""))}</div>' if leaving.get("mood") else "")
+            + (f'<div style="margin:4px 0;"><strong>Next:</strong> {_esc(leaving.get("direction",""))}</div>' if leaving.get("direction") else "")
+            + (f'<ul style="margin:6px 0 0;padding-left:18px;">{dep_items}</ul>' if dep_items else "")
+            + (f'<div style="margin:6px 0 0;font-style:italic;color:#5a3a10;">Lingers: {_esc(leaving.get("lingers",""))}</div>' if leaving.get("lingers") else "")
+            + '</div>'
+        )
+    parts.append('</div>')
+    return "".join(parts)
+
+
+async def inject_module_dialog(module_html_path: Path, mission: Dict) -> bool:
+    """Add a named-NPC-voiced Table Talk section to any module.html. Idempotent.
+
+    Returns True if a section was written. Skips modules that already carry a
+    per-scene dialog block (published_pipeline) or that have already been patched.
+    """
+    try:
+        html = module_html_path.read_text(encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"[dialogs] module dialog skipped (no file): {e}")
+        return False
+    if 'class="dialog-block"' in html or "Table Talk --" in html:
+        return False  # already has dialog (per-scene published, or already patched)
+
+    npc = _npc_context(mission)
+    grounding = _module_grounding(html)
+    data: Dict = {}
+    try:
+        raw = await _ask(_build_module_dialog_prompt(mission, npc, grounding), system=_SYSTEM)
+        if raw:
+            data = _parse_json_safe(raw) or {}
+    except Exception as e:
+        logger.debug(f"[dialogs] module dialog LLM failed, using fallback: {e}")
+    if not data.get("dialogs"):
+        data = _fallback_module_dialog(mission, npc)
+
+    section = _render_dialog_inline(data, npc)
+    if not section:
+        return False
+
+    # Insert before the Mimir reference footer if present, else before </body>.
+    anchor = html.find('<div style="margin:24px 0;border-top:3px solid #1a1a2e;')
+    if anchor == -1:
+        anchor = html.rfind("</body>")
+    if anchor == -1:
+        patched = html + section
+    else:
+        patched = html[:anchor] + section + html[anchor:]
+    module_html_path.write_text(patched, encoding="utf-8")
+    logger.info(f"[dialogs] Table Talk section injected into {module_html_path.name}")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Skill Check Cues — contextual setup + success/fail narration for the checks
+# in any pipeline's module. Module-level reference block; LLM-refined when
+# available, deterministic per-skill cues otherwise. Idempotent.
+# ---------------------------------------------------------------------------
+
+_SKILLS = [
+    "Acrobatics", "Animal Handling", "Arcana", "Athletics", "Deception", "History",
+    "Insight", "Intimidation", "Investigation", "Medicine", "Nature", "Perception",
+    "Performance", "Persuasion", "Religion", "Sleight of Hand", "Stealth", "Survival",
+]
+
+# Per-skill default narration: (setup, success, failure). Used as the deterministic
+# fallback and as the baseline the LLM refines against.
+_SKILL_CUE: Dict[str, tuple] = {
+    "Religion":        ("read the rite, relic, or sacred mark for meaning", "the meaning resolves -- they know what is safe to touch and what to avoid", "they misread a sign; a clue is lost or something sacred reacts badly"),
+    "Survival":        ("read the ground, the tracks, and the shifting route", "they find the safe line and keep their bearings", "the route turns on them -- lost time, or they stumble into a hazard"),
+    "Investigation":   ("work the evidence and piece together what happened", "a concrete lead surfaces that moves the job forward", "the trail muddies; a wrong assumption costs them later"),
+    "Perception":      ("scan the scene for what is out of place", "they catch the detail that matters before it bites", "they miss it -- the threat or clue stays hidden for now"),
+    "Persuasion":      ("make their case and read how it lands", "the other side gives ground -- access, intel, or a better price", "they overplay it and the door closes a little"),
+    "Insight":         ("watch for the tell beneath the words", "they read the truth, or the lie, clearly", "they trust the wrong read and act on it"),
+    "Intimidation":    ("apply pressure without making it a fight", "the target folds and gives what was asked", "they push too far and it hardens into hostility"),
+    "Stealth":         ("move and act without drawing eyes", "they stay unseen and keep the advantage", "a sound, a shadow, a slip -- someone notices"),
+    "Arcana":          ("parse the magical signature at work", "they understand the effect and how to handle it", "they misjudge the magic and it surprises them"),
+    "Nature":          ("read the living and natural signs here", "the environment gives up its pattern", "they misjudge it; the wilds or the wildlife react"),
+    "Athletics":       ("force the physical problem -- climb, haul, break, or hold", "raw effort wins through", "they fall short -- strain, a slip, or lost ground"),
+    "Acrobatics":      ("thread the unstable, the narrow, or the fast", "they keep their feet and their timing", "balance fails at the worst moment"),
+    "Sleight of Hand": ("do the delicate work unseen -- lift, plant, or palm", "clean and unnoticed", "fumbled -- it is spotted or damaged"),
+    "Medicine":        ("assess and stabilize the body in front of them", "they hold the line on a life, or read the true cause", "they misjudge the injury; it worsens or misleads"),
+    "Deception":       ("sell a version of the truth", "it is bought, at least for now", "the seams show and trust drops"),
+    "History":         ("recall what the records and old stories hold", "the relevant fact surfaces", "memory fails or misleads them"),
+    "Animal Handling": ("read and steady the creature", "it calms or cooperates", "it spooks, balks, or turns on them"),
+    "Performance":     ("hold attention and shape the mood", "the room moves with them", "it falls flat or draws the wrong attention"),
+}
+_SKILL_CUE_DEFAULT = ("attempt the task under pressure", "it works -- they get what they were after", "it fails -- a setback, a cost, or a closed option")
+
+_SKILL_RE = re.compile(
+    r"\b(" + "|".join(re.escape(s) for s in _SKILLS) + r")\b\s*(?:check)?\s*(?:DC\s*(\d{1,2}))?"
+    r"|DC\s*(\d{1,2})\s*\b(" + "|".join(re.escape(s) for s in _SKILLS) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_skill_checks(module_html: str, limit: int = 8) -> List[Dict]:
+    """Find distinct skill checks in a module with a short context snippet."""
+    text = _strip_tags(module_html)
+    found: List[Dict] = []
+    seen = set()
+    for m in _SKILL_RE.finditer(text):
+        skill = (m.group(1) or m.group(4) or "").strip()
+        dc    = (m.group(2) or m.group(3) or "").strip()
+        if not skill:
+            continue
+        skill = skill.title() if skill.lower() != "sleight of hand" else "Sleight of Hand"
+        key = (skill.lower(), dc)
+        if key in seen:
+            continue
+        seen.add(key)
+        a = max(0, m.start() - 70)
+        b = min(len(text), m.end() + 70)
+        context = re.sub(r"\s+", " ", text[a:b]).strip()
+        found.append({"skill": skill, "dc": dc, "context": context})
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _fallback_skill_cues(checks: List[Dict]) -> List[Dict]:
+    out = []
+    for c in checks:
+        setup, succ, fail = _SKILL_CUE.get(c["skill"], _SKILL_CUE_DEFAULT)
+        out.append({**c, "setup": setup, "success": succ, "failure": fail})
+    return out
+
+
+def _build_skill_cues_prompt(mission: Dict, checks: List[Dict]) -> str:
+    title = mission.get("title", "the mission")
+    listed = "\n".join(
+        f'- {c["skill"]}' + (f' DC {c["dc"]}' if c["dc"] else "") + f' | context: {c["context"]}'
+        for c in checks
+    )
+    return f"""Mission: "{title}".
+Here are the skill checks that appear in this module, with the surrounding text:
+{listed}
+
+For EACH check, write table-ready narration tied to what the check is actually for in THIS mission.
+Output valid JSON only, no markdown:
+{{
+  "checks": [
+    {{"skill": "<skill>", "dc": "<dc or empty>",
+      "setup": "one sentence: what attempting this check looks like in the fiction",
+      "success": "one sentence: what the DM narrates on a success (name the concrete result)",
+      "failure": "one sentence: what the DM narrates on a failure (a real cost or setback)"}}
+    -- one entry per check above, same order
+  ]
+}}"""
+
+
+def _render_skill_cues(cues: List[Dict]) -> str:
+    if not cues:
+        return ""
+    rows = []
+    for c in cues:
+        head = _esc(c["skill"]) + (f' DC {_esc(c["dc"])}' if c.get("dc") else "")
+        ctx  = f' <span style="color:#888;font-weight:normal;font-style:italic;">-- {_esc(c["context"])[:90]}</span>' if c.get("context") else ""
+        rows.append(
+            '<div style="border:1px solid #b8923a;border-left:5px solid #8a5a1f;border-radius:6px;padding:10px 14px;margin:8px 0;background:#fffdf5;">'
+            f'<div style="font-weight:700;color:#7a4a10;margin-bottom:4px;">{head}{ctx}</div>'
+            f'<div style="font-size:13px;margin:2px 0;"><strong style="color:#5a4020;">Setup:</strong> {_esc(c.get("setup",""))}</div>'
+            f'<div style="font-size:13px;margin:2px 0;"><strong style="color:#2a6a2a;">Success:</strong> {_esc(c.get("success",""))}</div>'
+            f'<div style="font-size:13px;margin:2px 0;"><strong style="color:#9a2a2a;">Failure:</strong> {_esc(c.get("failure",""))}</div>'
+            '</div>'
+        )
+    return (
+        '<div style="margin:22px 0;border-top:3px solid #8a5a1f;padding-top:14px;">'
+        '<h2 style="color:#7a4a10;margin:0 0 4px;">Skill Check Cues</h2>'
+        '<div style="font-size:12px;color:#666;margin-bottom:10px;">Contextual setup and success/failure narration for the checks in this module. Improvise around these; keep the named stakes consistent.</div>'
+        + "".join(rows) + "</div>"
+    )
+
+
+async def inject_skill_check_cues(module_html_path: Path, mission: Dict) -> bool:
+    """Append a contextual Skill Check Cues block to any module.html. Idempotent."""
+    try:
+        html = module_html_path.read_text(encoding="utf-8")
+    except Exception as e:
+        logger.debug(f"[dialogs] skill cues skipped (no file): {e}")
+        return False
+    if "Skill Check Cues" in html:
+        return False
+    checks = _detect_skill_checks(html)
+    if not checks:
+        return False
+
+    cues: List[Dict] = []
+    try:
+        raw = await _ask(_build_skill_cues_prompt(mission, checks), system=_SYSTEM)
+        data = _parse_json_safe(raw) if raw else {}
+        llm = data.get("checks") if isinstance(data, dict) else None
+        if llm:
+            # Merge LLM narration onto detected checks (defensive: keep our skill/dc/context)
+            for i, c in enumerate(checks):
+                src = llm[i] if i < len(llm) else {}
+                cues.append({**c,
+                             "setup":   str(src.get("setup") or "").strip(),
+                             "success": str(src.get("success") or "").strip(),
+                             "failure": str(src.get("failure") or "").strip()})
+            # backfill any blanks from deterministic cues
+            for c in cues:
+                d = _SKILL_CUE.get(c["skill"], _SKILL_CUE_DEFAULT)
+                c["setup"]   = c["setup"]   or d[0]
+                c["success"] = c["success"] or d[1]
+                c["failure"] = c["failure"] or d[2]
+    except Exception as e:
+        logger.debug(f"[dialogs] skill cues LLM failed, using fallback: {e}")
+    if not cues:
+        cues = _fallback_skill_cues(checks)
+
+    section = _render_skill_cues(cues)
+    if not section:
+        return False
+    anchor = html.find('<div style="margin:24px 0;border-top:3px solid #1a1a2e;')
+    if anchor == -1:
+        anchor = html.rfind("</body>")
+    patched = (html + section) if anchor == -1 else (html[:anchor] + section + html[anchor:])
+    module_html_path.write_text(patched, encoding="utf-8")
+    logger.info(f"[dialogs] Skill Check Cues injected into {module_html_path.name} ({len(cues)} checks)")
+    return True

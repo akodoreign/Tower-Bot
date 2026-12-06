@@ -30,7 +30,6 @@ from __future__ import annotations
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -38,17 +37,20 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List, Any
 
-import httpx
 
 from src.log import logger
 from src.mission_builder.html_renderer import _faction_color, _CSS, _page
-from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_strength
+from src.mission_builder.cr_scaling import (
+    mission_cr,
+    difficulty_band,
+    mission_difficulty,
+    party_strength as _party_strength,
+)
 from src.mission_builder.monster_roster import faction_role_monsters, mission_enemy_entry
 
 OUTPUT_BASE  = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL    = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 # ---------------------------------------------------------------------------
 # Mission type detection
@@ -485,8 +487,14 @@ TIER_SCALES = {
     "legend":   {"defender_mult": 2.0, "grunt_bonus": 6,  "morale_mult": 2.0},
 }
 
-def _tier_scale(tier: str) -> Dict:
-    return TIER_SCALES.get((tier or "standard").lower(), TIER_SCALES["standard"])
+def _tier_scale(mission: dict) -> Dict:
+    """Scale row for this mission, chosen by numeric difficulty.
+
+    Keyed off difficulty_band(), NOT the raw tier string -- live tiers
+    ('high-stakes', 'divine', 'rift', 'tower'...) are not rows here, so a tier
+    lookup fell through to 'standard' and every assault was built as difficulty 5.
+    """
+    return TIER_SCALES.get(difficulty_band(mission), TIER_SCALES["standard"])
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +513,19 @@ MORALE_STATES = [
 # Ollama helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "", tokens: int = 1400) -> str:
     """Call Ollama via the shared queue with up to 10 retries and backoff."""
     from src.ollama_queue import call_ollama
@@ -517,7 +538,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1400) -> str:
         "model":    OLLAMA_MODEL,
         "messages": messages,
         "stream":   False,
-        "options":  {"temperature": 0.85, "num_predict": tokens},
+        "options":  {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(system + prompt, tokens)},
     }
 
     max_attempts = 10
@@ -628,7 +649,7 @@ Return JSON only:
                 f"Neutralise {commander['label']} — the defense collapses without them",
             ],
             "position_desc":     f"A fortified {position}. Defenders have had time to prepare.",
-            "position_approach_read_aloud": f"The {position} rises ahead of you, {defending_faction} banners visible above the outer wall. The sounds of preparation carry across the open ground — orders barked, equipment checked, the creak of a gate mechanism. Nothing moves yet, but nothing is still.",
+            "position_approach_read_aloud": (lambda: __import__('src.mission_builder.read_aloud_library', fromlist=['scene_read_aloud']).scene_read_aloud("s1", mission_type="assault", contact="the commander", location=position))(),
             "commander_dialogue": [
                 f"Hold the line. They bleed the same as anyone.",
                 f"Fall back to the inner position — this is not over.",
@@ -729,47 +750,6 @@ Return JSON only:
 # A1111 map
 # ---------------------------------------------------------------------------
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[ASSAULT] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[ASSAULT] A1111 unavailable after 10 attempts")
-    return False
-
-
-_POSITION_MAP_STYLES: List[tuple] = [
-    ("gate",       "Town Exterior Table Map, gatehouse entry, portcullis, flanking guard towers, courtyard beyond, approach road"),
-    ("outpost",    "Town Exterior Table Map, outer wall, entry checkpoint, interior yard, guard post at corners"),
-    ("checkpoint", "Town Exterior Table Map, road crossing, inspection lanes, guard posts, barrier structures"),
-    ("warehouse",  "Interior Table Map, loading dock entry, storage floor, office section, loading bay exits"),
-    ("vault",      "Interior Table Map, reinforced entry corridor, security alcoves, inner vault chamber, single approach"),
-    ("safehouse",  "Interior Table Map, cramped rooms, multiple entry points, hidden passages, barricaded interior doors"),
-    ("annex",      "Interior Table Map, main entry, connecting corridors, locked rooms, objective chamber at rear"),
-    ("facility",   "Interior Table Map, reception entry, operational floor, secure inner section, utility passages"),
-    ("shrine",     "Interior Table Map, ceremonial entry, prayer chamber, inner sanctum, altar room at centre"),
-    ("hall",       "Interior Table Map, grand entry, open main chamber, flanking galleries, dais or stage at far end"),
-    ("dock",       "Interior Table Map, pier entry, warehouse flanking, loading cranes, water edge on one side"),
-    ("billet",     "Interior Table Map, bunkroom entry, common area, armoury alcove, command room at rear"),
-    ("office",     "Interior Table Map, reception entry, open floor plan, private offices, secure back room"),
-    ("club",       "Interior Table Map, main entrance, open social floor, private rooms, back office"),
-]
-
-def _position_map_style(position: str) -> str:
-    pos_low = position.lower()
-    for key, style in _POSITION_MAP_STYLES:
-        if key in pos_low:
-            return style
-    return "Interior Table Map, exterior approach, fortified entry, interior rooms, objective chamber at rear"
-
-
 async def _generate_assault_map(
     position: str,
     defending_faction: str,
@@ -777,103 +757,14 @@ async def _generate_assault_map(
     out_dir: Path,
 ) -> Optional[Path]:
     out = out_dir / "assault_map.png"
-    import re
-    map_style = _position_map_style(position)
-    # Strip SD1.5 LoRA prefix tokens (meaningless to Flux)
-    map_style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', map_style, count=1, flags=re.IGNORECASE).strip(', ')
-    is_dungeon = "dungeon" in map_style.lower()
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-
-    # Chokepoint features as visual elements
-    chokepoint_tokens = ", ".join(
-        cp.get("name", "")[:30] for cp in chokepoints if cp.get("name")
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": defending_faction},
+        out,
+        mission_type="assault",
+        location_name=position,
+        description=" ".join(cp.get("name", "") for cp in chokepoints if cp.get("name")),
     )
-
-    faction_tint = {
-        "Wardens of Ash":   "grey stone military aesthetic, ash sigil markers, utilitarian fortification",
-        "Tower Authority":  "official enforcement colours, regulation signage, structured layout",
-        "Patchwork Saints": "improvised community defenses, mismatched barricades, lived-in",
-        "Wizards Tower":    "arcane wards on walls, glowing rune reinforcements, magical barrier nodes",
-        "Argent Blades":    "mercenary colours, weapon racks, professional barricade lines",
-        "Obsidian Lotus":   "minimal signage, concealed entries, shadow-friendly recesses",
-        "Glass Sigil":      "wealth-district materials, elegant facade, hidden reinforcements",
-        "Serpent Choir":    "cult symbols at entry points, ritual markings, dim sacred lighting",
-        "Brother Thane's Cult": "vigil candles, Returned symbols, converted civilian space",
-        "Iron Fang Consortium": "industrial materials, iron-braced doors, consortium markings",
-    }.get(defending_faction, "neutral stone and timber fortification")
-
-    positive = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        map_style,
-        chokepoint_tokens,
-        "defender positions marked, cover objects placed, chokepoint at entry",
-        "assault approach visible, exterior and interior both shown",
-        faction_tint,
-        "high fantasy cyberpunk fusion, wealth-stratified technology",
-    ]))
-    negative = "characters, people, isometric, perspective, watermark, text"
-
-    payload = {
-        "prompt":          positive,
-        "negative_prompt": negative,
-        "width":           1024,
-        "height":          1024,
-        "steps":           20,
-        "cfg_scale":       1.0,
-        "sampler_name":    "Euler",
-        "seed":            -1,
-    }
-
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    max_map_attempts = 10
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            from src.news_feed import a1111_lock
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("assault_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[ASSAULT] A1111 deferred by resource cop: {decision.reason}")
-                from src.mission_builder.vtt_renderer import save_vtt_battlemap
-                save_vtt_battlemap(out, None, context={"title": position, "location": position, "prompt": positive, "kind": "assault fort"})
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(out, images[0], context={"title": position, "location": position, "prompt": positive, "kind": "assault fort"})
-            logger.info(f"[ASSAULT] Map saved: {out.name}")
-            return out
-        except Exception as e:
-            logger.warning(f"[ASSAULT] Map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[ASSAULT] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-
-    # All attempts exhausted — fall back to deterministic
-    logger.error("[ASSAULT] Map generation failed after 10 attempts — using deterministic fallback")
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    save_vtt_battlemap(out, None, context={"title": position, "location": position, "prompt": positive, "kind": "assault fort"})
-    logger.info(f"[ASSAULT] Deterministic VTT map saved: {out.name}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-# HTML helpers
-# ---------------------------------------------------------------------------
 
 def _e(s: Any) -> str:
     import html
@@ -1097,6 +988,8 @@ def render_assault_module(
 </div>
 """
 
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, faction)
 
 
@@ -1261,10 +1154,13 @@ async def build_assault_module(mission: dict, out_dir: Optional[Path] = None) ->
         out_dir = OUTPUT_BASE / f"{_safe_filename(title)}_{ts}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"[ASSAULT] Building: {title!r} | faction={faction} | defending={defending_faction} | tier={tier}")
+    logger.info(
+        f"[ASSAULT] Building: {title!r} | faction={faction} | defending={defending_faction} "
+        f"| tier={tier} | difficulty={mission_difficulty(mission)} ({difficulty_band(mission)})"
+    )
 
     attacker_force   = _get_force(faction)
-    tier_data        = _tier_scale(tier)
+    tier_data        = _tier_scale(mission)
     position         = _pick_position(defending_faction)
     strength         = _party_strength()
 
@@ -1298,13 +1194,10 @@ async def build_assault_module(mission: dict, out_dir: Optional[Path] = None) ->
     # Map
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_assault_map(position, defending_faction, chokepoints, out_dir)
-        else:
-            logger.warning("[ASSAULT] A1111 not available — skipping map")
+        map_path = await _generate_assault_map(position, defending_faction, chokepoints, out_dir)
 
     # Mimir: commander + defender catalog lookup
-    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="assault")
     target_cr = mission_cr(mission)
     db_guards = faction_role_monsters(["enforcer", "shieldbearer", "zealot"], count=1, cr_max=target_cr)
@@ -1330,19 +1223,24 @@ async def build_assault_module(mission: dict, out_dir: Optional[Path] = None) ->
                     for _e in _a_enemies:
                         if not _e.get("name"):
                             continue
+                        # Curated monsters are already on DDB with their real stats.
+                        # Re-pushing would just create a second, worse copy.
+                        if _e.get("ddb_url"):
+                            logger.debug(f"[DDB_HB] Already on DDB, skipping: {_e['name']!r}")
+                            continue
                         _cr = str(_e.get("cr", "1"))
                         try:
                             _cr_num = float(_cr.replace("1/8","0.125").replace("1/4","0.25").replace("1/2","0.5"))
                         except Exception:
                             _cr_num = 1.0
-                        _prebuilt = {
+                        _prebuilt = dict(_e.get("statblock") or {}) or {
                             "hp":            _e.get("hp") or max(1, int(_cr_num * 13 + 7)),
                             "ac":            _e.get("ac") or max(10, min(18, int(_cr_num + 12))),
                             "creature_type": _e.get("creature_type", "humanoid"),
                             "speed":         _e.get("speed", "30 ft."),
                         }
                         _atks = _e.get("attacks", [])
-                        if _atks:
+                        if _atks and not _prebuilt.get("actions"):
                             _prebuilt["actions"] = "\n\n".join(
                                 f"**{a.split('.')[0]}.** {'.'.join(a.split('.')[1:]).strip()}"
                                 if '.' in a else f"**Attack.** {a}"
@@ -1353,9 +1251,9 @@ async def build_assault_module(mission: dict, out_dir: Optional[Path] = None) ->
                             logger.info(f"[DDB_HB] Direct push: {_e['name']!r} CR {_cr}")
                         except Exception as _de:
                             logger.warning(f"[DDB_HB] Direct push failed for {_e.get('name')!r}: {_de}")
-                asyncio.create_task(_push_all_direct())
+                await _push_all_direct()
         except Exception as _dex:
-            logger.warning(f"[DDB_HB] Could not start direct push task: {_dex}")
+            logger.warning(f"[DDB_HB] DDB direct push failed: {_dex}")
 
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Assault Map")
@@ -1365,7 +1263,8 @@ async def build_assault_module(mission: dict, out_dir: Optional[Path] = None) ->
         mission, position, defending_faction, attacker_force, defender_type,
         commander, briefing, chokepoints, attacker_morale, defender_morale, strength, map_path, out_dir,
     )
-    module_html += _ms(_enriched, [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms(_enriched, _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_assault_session(
@@ -1446,8 +1345,8 @@ async def build_assault_module(mission: dict, out_dir: Optional[Path] = None) ->
 
     # DB slug
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="ASSAULT")
     except Exception as _e:
         logger.warning(f"[ASSAULT] Could not write module_slug: {_e}")
 

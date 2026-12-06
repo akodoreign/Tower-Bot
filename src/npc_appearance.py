@@ -8,7 +8,6 @@ For each NPC in the database, generates:
   - Style description for Stable Diffusion (based on race, class, faction aesthetic)
 
 Stored in: MySQL npc_appearances table
-Also rebuilds npc_roster.txt for RAG system.
 
 Usage:
   python -m src.npc_appearance   (run once to generate all)
@@ -25,12 +24,17 @@ from pathlib import Path
 from typing import Optional
 
 from src.log import logger
-from src.db_api import raw_query, raw_execute, db
+from src.db_api import (
+    canonical_subclass_name,
+    pick_canonical_subclass,
+    raw_execute,
+    raw_query,
+    db,
+)
 
 # Keep NPC_APP_DIR for backward compatibility with npc_lifecycle.py references
 DOCS_DIR         = Path(__file__).resolve().parent.parent / "campaign_docs"
 NPC_APP_DIR      = DOCS_DIR / "npc_appearances"
-NPC_ROSTER_FILE  = DOCS_DIR / "npc_roster.json"   # imported by cogs/images.py for /gearrun
 NPC_APP_DIR.mkdir(exist_ok=True)
 
 # ─── Race-based physical baselines ──────────────────────────────────────────
@@ -91,7 +95,7 @@ RACE_SD_TRAITS: dict[str, str] = {
     "minotaur":        "minotaur, humanoid with bull head and horns, covered in short fur, hooves, muscular 7ft frame, bovine snout",
     "leonin":          "leonin, humanoid lion, tawny or dark fur covering body, full mane, feline face with fangs, clawed hands",
     "loxodon":         "loxodon, humanoid elephant, broad grey trunk for nose, large fan ears, thick tough grey hide, tusks, 7ft",
-    "tabaxi":          "tabaxi catfolk, adult humanoid with human-like face structure, cat ears on top of head, light short facial fur, subtle whisker marks, feline eyes, small catlike nose, long tail, lithe",
+    "tabaxi":          "tabaxi catfolk, adult humanoid feline person, human-like face structure with visible lips and chin, cat ears on top of head, light short facial fur or markings, feline eyes, small catlike nose, long tail, lithe",
     "aarakocra":       "aarakocra, humanoid eagle-bird, feathered body, beak, wings on arms or separate, taloned feet, 5ft",
     "kenku":           "kenku, humanoid raven, black iridescent feathers, corvid beak, dark intelligent eyes, 5ft, no wings",
     "owlin":           "owlin, humanoid owl, soft feathers, large forward-facing eyes, short hooked beak, silent wings on back",
@@ -101,7 +105,7 @@ RACE_SD_TRAITS: dict[str, str] = {
     "grung":           "grung, small frog humanoid 3ft, brightly colored toxic skin, large sticky hands, wide flat face, large eyes",
     "locathah":        "locathah, fish-humanoid, scaled body, finned ridges, gills on neck, webbed hands, no hair, aquatic features",
     "triton":          "triton, humanoid aquatic, blue-green tinted skin, finned ears, gills, webbed hands, flowing silver or blue hair",
-    "tabaxi":          "tabaxi catfolk, adult humanoid with human-like face structure, cat ears on top of head, light short facial fur, subtle whisker marks, feline eyes, small catlike nose, long tail, lithe athletic build",
+    "tabaxi":          "tabaxi catfolk, adult humanoid feline person, human-like face structure with visible lips and chin, cat ears on top of head, light short facial fur or markings, feline eyes, small catlike nose, long tail, lithe athletic build",
     # ── Genasi variants ──────────────────────────────────────────────────────
     "fire genasi":     "fire genasi, humanoid with deep red or orange skin, hair that flickers and moves like flame, ember-like eyes",
     "water genasi":    "water genasi, humanoid with blue-green skin, hair that flows like underwater, gills, amphibious features",
@@ -162,8 +166,8 @@ SPECIES_PORTRAIT_RULES: dict[str, tuple[str, str]] = {
         "human face, human nose, human ears, human hair, smooth human skin, cat ears, furry mammal face",
     ),
     "tabaxi": (
-        "Mandatory tabaxi anatomy: adult catfolk with human-like face structure, light short fur over face and body, cat ears, feline eyes, subtle whisker marks, tail; not a full animal muzzle.",
-        "ordinary human, missing cat ears, full animal snout, big cat head, fursuit, heavy fur, dog features, reptile scales",
+        "Mandatory tabaxi anatomy: adult humanoid catfolk, human-like facial structure, visible humanlike lips and chin, small catlike nose, cat ears on top of head, feline eyes, subtle whisker marks or light short facial fur, long tail, lithe humanoid body. Must read as a humanoid feline woman or man, not a housecat head.",
+        "ordinary human, missing cat ears, domestic cat, house cat, full animal head, cat head on human body, full animal snout, protruding muzzle, big cat head, pet cat face, fursuit, mascot head, heavy fur, dog features, reptile scales",
     ),
     "kobold": (
         "Mandatory kobold anatomy: very small adult reptilian humanoid, narrow lizard snout, scales, small horns, large eyes, wiry frame.",
@@ -428,6 +432,33 @@ CLASS_PROFILES = {
         "style_note": "scarred, dark, the smell of alchemical reagents — clothing shows the cost of the power",
     },
     # Non-class roles — estimate by faction role
+    "gunslinger": {
+        "role":      "firearm duelist",
+        "primary":   ["DEX 17", "CHA 14", "CON 13"],
+        "secondary": ["WIS 12", "INT 10", "STR 9"],
+        "hp_range":  "38-54",
+        "weapons":   "pistol, rifle, dagger",
+        "armour":    "studded leather coat",
+        "style_note": "powder-stained coat, ammunition belts, calm quick-draw posture",
+    },
+    "monster hunter": {
+        "role":      "professional monster slayer",
+        "primary":   ["DEX 16", "INT 14", "CON 14"],
+        "secondary": ["STR 12", "WIS 12", "CHA 8"],
+        "hp_range":  "48-65",
+        "weapons":   "longsword, crossbow, monster traps",
+        "armour":    "studded leather or chain mail",
+        "style_note": "grim field kit, trophy scars, alchemical oils, traps and monster notes close at hand",
+    },
+    "pugilist": {
+        "role":      "bare-knuckle brawler",
+        "primary":   ["STR 17", "CON 15", "DEX 12"],
+        "secondary": ["CHA 11", "WIS 10", "INT 8"],
+        "hp_range":  "55-72",
+        "weapons":   "fists, improvised weapons, brass knuckles",
+        "armour":    "light armour or no armour",
+        "style_note": "scarred hands, street-fighting stance, practical clothing that can take a beating",
+    },
     "senior acquisitions agent": {
         "role":      "field agent and broker",
         "primary":   ["CHA 16", "DEX 14", "INT 13"],
@@ -613,6 +644,9 @@ def _class_key(rank: str, role: str = "") -> str:
     # Role-text keyword fallbacks — ordered most-specific first
     kw = combined
     if any(x in kw for x in ("alchemist", "potion", "alchemy")):      return "artificer"
+    if any(x in kw for x in ("gunslinger", "gunfighter", "pistol", "rifle", "firearm", "quickdraw", "quick-draw")): return "gunslinger"
+    if any(x in kw for x in ("monster hunter", "monster-hunter", "slayer", "quarry")): return "monster hunter"
+    if any(x in kw for x in ("pugilist", "brawler", "boxer", "bare-knuckle", "bareknuckle")): return "pugilist"
     if any(x in kw for x in ("intelligence", "informant", "info")):   return "information broker"
     if any(x in kw for x in ("acquisition", "relic", "retrieval")):   return "senior acquisitions agent"
     if any(x in kw for x in ("archive", "librarian", "catalogu")):    return "archivist"
@@ -696,19 +730,22 @@ _CLASS_TO_DND: dict[str, tuple[str, str | None]] = {
     "sorcerer":                  ("Sorcerer",     None),
     "artificer":                 ("Artificer",    None),
     "blood hunter":              ("Blood Hunter", None),
+    "gunslinger":                ("Gunslinger",   None),
+    "monster hunter":            ("Monster Hunter", None),
+    "pugilist":                  ("Pugilist",     None),
     # Non-class roles mapped to closest D&D equivalent
     "senior acquisitions agent": ("Rogue",        "Mastermind"),
-    "inspector":                 ("Rogue",        "Inquisitive"),
+    "inspector":                 ("Rogue",        "Inquisitor"),
     "information broker":        ("Rogue",        "Mastermind"),
-    "archivist":                 ("Wizard",       "Loremaster"),
-    "memory architect":          ("Wizard",       "Psionic"),
+    "archivist":                 ("Wizard",       "Order of Scribes"),
+    "memory architect":          ("Wizard",       "Diviner"),
     "contract mediator":         ("Cleric",       "Order Domain"),
     "field captain":             ("Fighter",      "Battle Master"),
-    "speaker":                   ("Bard",         "Eloquence"),
+    "speaker":                   ("Bard",         "College of Eloquence"),
     "senior blade":              ("Fighter",      "Champion"),
     "warden":                    ("Fighter",      "Battle Master"),
     "officer":                   ("Fighter",      "Battle Master"),
-    "compliance officer":        ("Rogue",        "Inquisitive"),
+    "compliance officer":        ("Rogue",        "Inquisitor"),
     "acolyte":                   ("Cleric",       None),
     "contract scribe":           ("Rogue",        "Mastermind"),
     "mercenary":                 ("Fighter",      None),
@@ -729,6 +766,9 @@ _CLASS_HIT_DIE: dict[str, int] = {
     "Warlock":      8,
     "Bard":         8,
     "Artificer":    8,
+    "Gunslinger":   8,
+    "Monster Hunter": 10,
+    "Pugilist":     10,
     "Wizard":       6,
     "Sorcerer":     6,
 }
@@ -748,6 +788,9 @@ _CLASS_SAVES: dict[str, list[str]] = {
     "Wizard":       ["INT", "WIS"],
     "Artificer":    ["CON", "INT"],
     "Blood Hunter": ["DEX", "INT"],
+    "Gunslinger":   ["DEX", "CHA"],
+    "Monster Hunter": ["DEX", "INT"],
+    "Pugilist":     ["STR", "CON"],
 }
 
 # rank keywords → (min_level, max_level)
@@ -838,6 +881,15 @@ def _build_dnd_statblock(class_key: str, class_prof: dict,
                           role_str: str = "") -> dict:
     """Return a full D&D 5e-compatible stat block dict for an NPC."""
     dnd_class, subclass = _CLASS_TO_DND.get(class_key, ("Fighter", None))
+    if dnd_class == "Wizard" and any(
+        word in f"{npc_name} {rank_str} {role_str}".lower()
+        for word in ("final authority", "yaulderna", "witch")
+    ):
+        subclass = "Witch"
+    subclass = canonical_subclass_name(dnd_class, subclass or "") or pick_canonical_subclass(
+        dnd_class,
+        f"{npc_name}:{rank_str}:{role_str}:{class_key}",
+    )
 
     scores  = _parse_stat_scores(
         class_prof.get("primary",   ["STR 14", "CON 12", "DEX 10"]),
@@ -881,13 +933,34 @@ async def _generate_npc_profile(npc: dict, force: bool = False) -> dict:
     role       = npc.get("role", "")
 
     race_key    = _race_key(species)
-    class_key   = _class_key(rank, role)
     faction_key = _faction_key(faction)
+
+    # Prefer dnd_class from data (canonical) over role-text inference.
+    # For multiclass (e.g. "Wizard / Rogue"), blend both profiles visually.
+    dnd_class_raw = npc.get("dnd_class") or npc.get("stats", {}).get("class") or ""
+    if dnd_class_raw and "/" in dnd_class_raw:
+        # Multiclass — take primary (left) for equipment, blend style notes
+        parts = [p.strip().lower() for p in dnd_class_raw.split("/")]
+        primary_key   = _class_key(parts[0], "")
+        secondary_key = _class_key(parts[1], "") if len(parts) > 1 else primary_key
+        prof_a = CLASS_PROFILES.get(primary_key,   CLASS_PROFILES["mercenary"])
+        prof_b = CLASS_PROFILES.get(secondary_key, CLASS_PROFILES["mercenary"])
+        class_key  = primary_key
+        class_prof = {
+            **prof_a,
+            # Blend: primary weapons + secondary style flavour
+            "style_note": f"{prof_a['style_note']}; also carries hallmarks of {secondary_key} training — {prof_b['style_note'].split(';')[0].split('—')[-1].strip()}",
+        }
+    elif dnd_class_raw:
+        class_key  = _class_key(dnd_class_raw.lower(), role)
+        class_prof = CLASS_PROFILES.get(class_key, CLASS_PROFILES["mercenary"])
+    else:
+        class_key  = _class_key(rank, role)
+        class_prof = CLASS_PROFILES.get(class_key, CLASS_PROFILES["mercenary"])
 
     race_note    = RACE_PHYSIQUE.get(race_key, RACE_PHYSIQUE["unknown"])
     race_sd      = get_race_sd_traits(species)
     race_guard   = species_visual_guard(species)
-    class_prof   = CLASS_PROFILES.get(class_key, CLASS_PROFILES["mercenary"])
     faction_vis  = FACTION_SD_NOTES.get(faction_key, FACTION_SD_NOTES["independent"])
 
     # Infer gender from pronouns in the appearance text

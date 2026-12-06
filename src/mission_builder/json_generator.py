@@ -396,12 +396,12 @@ async def generate_module_json(
     faction = mission.get("faction", "Unknown")
     tier = mission.get("tier", "standard")
     mission_type = mission.get("type", mission.get("mission_type", tier))
-    difficulty_rating = mission.get("difficulty_rating", 5)  # Default: Challenging
+    difficulty = mission.get("difficulty", 5)  # Default: Challenging
     
     logger.info(f"📋 ════════════════════════════════════════")
     logger.info(f"📋 JSON MODULE GENERATION STARTED")
     logger.info(f"📋   Mission: {title}")
-    logger.info(f"📋   Type: {mission_type} | Difficulty: {get_difficulty_description(difficulty_rating)}")
+    logger.info(f"📋   Type: {mission_type} | Difficulty: {get_difficulty_description(difficulty)}")
     logger.info(f"📋   Faction: {faction} | Tier: {tier}")
     logger.info(f"📋   Player: {player_name}")
     logger.info(f"📋 ════════════════════════════════════════")
@@ -420,7 +420,7 @@ async def generate_module_json(
             title=title,
             mission_type=mission_type,
             faction=faction,
-            difficulty=difficulty_rating,
+            difficulty=difficulty,
         )
         logger.info(f"📋   Updated title: {title}")
     except Exception as e:
@@ -429,7 +429,7 @@ async def generate_module_json(
     
     # Add mission type context to generation
     ctx["mission_type"] = mission_type
-    ctx["difficulty_rating"] = difficulty_rating
+    ctx["difficulty"] = difficulty
     ctx["title"] = title  # Use enhanced title
     
     # Build forbidden names list
@@ -494,7 +494,7 @@ async def generate_module_json(
     
     # Add difficulty rating to metadata
     builder.set_metadata(
-        difficulty_rating=difficulty_rating,
+        difficulty=difficulty,
         mission_type=mission_type,
     )
     

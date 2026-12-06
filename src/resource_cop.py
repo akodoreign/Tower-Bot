@@ -21,8 +21,11 @@ from typing import Any, Literal
 
 import httpx
 
+from src import basalt_qwen
+
 ResourceName = Literal["a1111", "ollama"]
-logger = logging.getLogger(__name__)
+# A child of src.log so these lines reach the bot's log handler.
+logger = logging.getLogger("src.log.resource_cop")
 
 _pipeline_lock = threading.RLock()
 _active_pipelines: dict[str, "PipelineRun"] = {}
@@ -201,115 +204,53 @@ def active_pipelines_sync() -> list[dict[str, Any]]:
     return [run.snapshot(now=now) for run in runs]
 
 
-def _a1111_url() -> str:
-    return os.getenv("A1111_URL", "http://127.0.0.1:7860").split()[0].rstrip("/")
-
-
 def _ollama_base_url() -> str:
     raw = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
     return raw.split("/api/")[0].split("/v1")[0].rstrip("/")
 
 
-def _existing_a1111_lock_busy() -> bool:
-    try:
-        from src.news_feed import a1111_lock
-
-        return bool(a1111_lock.locked())
-    except Exception:
-        return False
-
-
 def _ollama_queue_snapshot() -> dict[str, Any]:
-    try:
-        import src.ollama_queue as oq
+    """GPU queue state, reported in decisions for visibility only."""
+    from src import gpu_queue
 
-        return {
-            "primary_locked": bool(oq._lock.locked()),
-            "quick_locked": bool(oq._quick_lock.locked()),
-            "primary_waiting": int(getattr(oq, "_waiting", 0)),
-            "quick_waiting": int(getattr(oq, "_quick_waiting", 0)),
-        }
-    except Exception:
-        return {
-            "primary_locked": False,
-            "quick_locked": False,
-            "primary_waiting": 0,
-            "quick_waiting": 0,
-        }
+    return {f"gpu_{k}": v for k, v in gpu_queue.snapshot().items()}
+
+
+def _comfy_url() -> str:
+    return os.getenv("COMFY_URL", "http://127.0.0.1:8188").split()[0].rstrip("/")
+
+
+def _image_decision(label: str, model_hint: str | None, reachable: bool, error: str = "") -> ResourceDecision:
+    # Image jobs queue for the GPU inside comfy_client.generate(), so being busy
+    # is not a reason to back off; only an unreachable ComfyUI is.
+    from src import gpu_queue
+
+    details = {"model_hint": model_hint or "",
+               **{f"gpu_{k}": v for k, v in gpu_queue.snapshot().items()}}
+    if not reachable:
+        return ResourceDecision.wait("a1111", label, 10, "ComfyUI is not reachable", error=error, **details)
+    return ResourceDecision.allow("a1111", label, "ComfyUI reachable; GPU queue will order the job", **details)
 
 
 async def ask_a1111(label: str, *, model_hint: str | None = None, url: str | None = None) -> ResourceDecision:
-    """Return whether A1111 appears safe for a new image/model-switch request."""
-    if _existing_a1111_lock_busy():
-        return ResourceDecision.wait("a1111", label, 10, "legacy A1111 lock is busy", model_hint=model_hint or "")
-
-    base = (url or _a1111_url()).rstrip("/")
+    """Return whether an image job can be submitted (ComfyUI is up)."""
     try:
         async with httpx.AsyncClient(timeout=float(os.getenv("RESOURCE_COP_A1111_TIMEOUT", "3"))) as client:
-            resp = await client.get(f"{base}/sdapi/v1/progress?skip_current_image=true")
+            resp = await client.get(f"{_comfy_url()}/queue")
             await _maybe_await(resp.raise_for_status())
-            data = await _maybe_await(resp.json())
+        return _image_decision(label, model_hint, True)
     except Exception as exc:
-        return ResourceDecision.wait("a1111", label, 10, "A1111 progress probe failed", error=repr(exc))
-
-    if not isinstance(data, dict):
-        return ResourceDecision.allow(
-            "a1111",
-            label,
-            "A1111 progress probe returned non-dict",
-            model_hint=model_hint or "",
-        )
-
-    progress = float(data.get("progress") or 0.0)
-    state = data.get("state") or {}
-    job_count = int(state.get("job_count") or 0)
-    job_no = int(state.get("job_no") or 0)
-    sampling_step = int(state.get("sampling_step") or 0)
-    busy = progress > 0.0 or sampling_step > 0 or (job_count > 0 and job_no < job_count)
-    details = {
-        "progress": progress,
-        "job_count": job_count,
-        "job_no": job_no,
-        "sampling_step": sampling_step,
-        "model_hint": model_hint or "",
-    }
-    if busy:
-        wait = float(os.getenv("RESOURCE_COP_A1111_WAIT", "10"))
-        return ResourceDecision.wait("a1111", label, wait, "A1111 reports active generation", **details)
-    return ResourceDecision.allow("a1111", label, "A1111 idle", **details)
+        return _image_decision(label, model_hint, False, repr(exc))
 
 
 def ask_a1111_sync(label: str, *, model_hint: str | None = None, url: str | None = None) -> ResourceDecision:
-    """Synchronous A1111 check for non-async paths such as pretty-map finalizers."""
-    if _existing_a1111_lock_busy():
-        return ResourceDecision.wait("a1111", label, 10, "legacy A1111 lock is busy", model_hint=model_hint or "")
-
-    base = (url or _a1111_url()).rstrip("/")
+    """Synchronous version for worker threads such as the pretty-map pass."""
     try:
         with httpx.Client(timeout=float(os.getenv("RESOURCE_COP_A1111_TIMEOUT", "3"))) as client:
-            resp = client.get(f"{base}/sdapi/v1/progress?skip_current_image=true")
-            resp.raise_for_status()
-            data = resp.json()
+            client.get(f"{_comfy_url()}/queue").raise_for_status()
+        return _image_decision(label, model_hint, True)
     except Exception as exc:
-        return ResourceDecision.wait("a1111", label, 10, "A1111 progress probe failed", error=repr(exc))
-
-    progress = float(data.get("progress") or 0.0)
-    state = data.get("state") or {}
-    job_count = int(state.get("job_count") or 0)
-    job_no = int(state.get("job_no") or 0)
-    sampling_step = int(state.get("sampling_step") or 0)
-    busy = progress > 0.0 or sampling_step > 0 or (job_count > 0 and job_no < job_count)
-    details = {
-        "progress": progress,
-        "job_count": job_count,
-        "job_no": job_no,
-        "sampling_step": sampling_step,
-        "model_hint": model_hint or "",
-    }
-    if busy:
-        wait = float(os.getenv("RESOURCE_COP_A1111_WAIT", "10"))
-        return ResourceDecision.wait("a1111", label, wait, "A1111 reports active generation", **details)
-    return ResourceDecision.allow("a1111", label, "A1111 idle", **details)
+        return _image_decision(label, model_hint, False, repr(exc))
 
 
 async def wait_for_a1111_turn(
@@ -329,7 +270,7 @@ async def wait_for_a1111_turn(
             return last
         sleep_for = min(last.wait_seconds, max(1.0, deadline - now))
         logger.info(
-            "[resource-cop] %s waiting %.0fs for A1111: %s",
+            "[resource-cop] %s waiting %.0fs for ComfyUI: %s",
             label,
             sleep_for,
             last.reason,
@@ -339,12 +280,19 @@ async def wait_for_a1111_turn(
     return last
 
 
-async def ask_ollama(label: str, *, track: Literal["primary", "quick"] = "primary") -> ResourceDecision:
-    """Return whether Ollama appears safe for a new generation request."""
-    try:
-        from src.ollama_busy import get_busy_reason, is_available
+async def ask_ollama(label: str, *, track: Literal["primary", "quick"] = "primary",
+                     holder: str | None = None) -> ResourceDecision:
+    """Return whether Ollama appears safe for a new generation request.
 
-        if not is_available():
+    `holder` is the key the caller passed to mark_busy(); it defaults to `label`.
+    A task holding the busy flag is never blocked by its own claim -- otherwise a
+    long task that marks busy and then asks permission deadlocks against itself.
+    """
+    holder_key = label if holder is None else holder
+    try:
+        from src.ollama_busy import get_busy_reason, is_available_for
+
+        if not is_available_for(holder_key):
             return ResourceDecision.wait(
                 "ollama",
                 label,
@@ -355,11 +303,22 @@ async def ask_ollama(label: str, *, track: Literal["primary", "quick"] = "primar
     except Exception:
         pass
 
+    # A busy GPU is not a reason to back off: every Ollama request waits for
+    # its turn on the GPU queue. (Refusing here made callers skip whenever one
+    # request was queued behind an image job.)
     queue = _ollama_queue_snapshot()
-    if track == "primary" and queue["primary_locked"]:
-        return ResourceDecision.wait("ollama", label, 10, "Ollama primary queue is busy", **queue)
-    if track == "quick" and queue["quick_waiting"] >= 3:
-        return ResourceDecision.wait("ollama", label, 20, "Ollama quick queue is backed up", **queue)
+
+    if basalt_base := basalt_qwen.base_url():
+        model = os.getenv("OLLAMA_MODEL")
+        if track == "quick":
+            model = os.getenv("OLLAMA_FAST_MODEL") or model
+        if basalt_qwen.is_qwen4(model):
+            try:
+                async with httpx.AsyncClient(timeout=float(os.getenv("RESOURCE_COP_OLLAMA_TIMEOUT", "3"))) as client:
+                    health = await basalt_qwen.health(client, basalt_base)
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+                return ResourceDecision.wait("ollama", label, 10, "Basalt health probe failed", error=repr(exc), **queue)
+            return ResourceDecision.allow("ollama", label, "Basalt reachable", loaded_models=int(health["loaded"]), **queue)
 
     base = _ollama_base_url()
     try:
@@ -382,11 +341,16 @@ async def wait_for_ollama_turn(
     *,
     track: Literal["primary", "quick"] = "primary",
     max_wait_seconds: float | None = None,
+    holder: str | None = None,
 ) -> ResourceDecision:
-    """Poll `ask_ollama` until it allows a request or the wait budget is exhausted."""
+    """Poll `ask_ollama` until it allows a request or the wait budget is exhausted.
+
+    Pass `holder` when the surrounding task marked itself busy under a different
+    key than `label` -- it is what keeps the task from waiting on itself.
+    """
     max_wait = float(os.getenv("RESOURCE_COP_OLLAMA_MAX_WAIT", "300")) if max_wait_seconds is None else max_wait_seconds
     deadline = asyncio.get_running_loop().time() + max_wait
-    last = await ask_ollama(label, track=track)
+    last = await ask_ollama(label, track=track, holder=holder)
     while not last.run_now:
         now = asyncio.get_running_loop().time()
         if now >= deadline:
@@ -399,5 +363,5 @@ async def wait_for_ollama_turn(
             last.reason,
         )
         await asyncio.sleep(sleep_for)
-        last = await ask_ollama(label, track=track)
+        last = await ask_ollama(label, track=track, holder=holder)
     return last

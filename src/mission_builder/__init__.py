@@ -80,6 +80,19 @@ from .encounters import (
 )
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output).
+    Only raises; capped at 32k. Local to this module by the no-shared-helpers
+    rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama_generate(
     prompt: str,
     system: str = "",
@@ -102,6 +115,7 @@ async def _ollama_generate(
                 "temperature": 0.75,
                 "num_predict": max_tokens,
                 "think": False,
+                "num_ctx": _fit_ctx(system + prompt, max_tokens),
             },
         },
         timeout=timeout,
@@ -314,7 +328,55 @@ async def generate_module(mission: dict, player_name: str = "") -> Optional[Path
     )
     try:
         result = await _generate_module_routed(mission, player_name)
-        await set_pipeline_phase(run.run_id, "completed", output_path=str(result or ""))
+        if result is None:
+            await set_pipeline_phase(run.run_id, "failed", output_path="")
+            await append_pipeline_failure(run.run_id, RuntimeError("Pipeline returned no output"))
+            return None
+        # Inject a named-NPC-voiced Table Talk dialog section into the module for
+        # every pipeline. Idempotent: skips published (already has per-scene
+        # dialog) and any already-patched module. Non-fatal on failure.
+        try:
+            from pathlib import Path as _P
+            from src.mission_builder.scene_dialogs import inject_module_dialog
+            _rp = _P(result)
+            _module_html = (_rp if _rp.is_dir() else _rp.parent) / "module.html"
+            if _module_html.exists():
+                await inject_module_dialog(_module_html, mission)
+        except Exception as _dlg_err:
+            logger.warning(f"[MODULE] Table Talk dialog injection failed: {_dlg_err}")
+        # NPC knowledge cards (Description + Motivation) for the contact and any
+        # roster NPC named in the module. Idempotent; skips modules already carrying
+        # the cards (e.g. published_pipeline). Non-fatal on failure.
+        try:
+            from pathlib import Path as _P2
+            from src.mission_builder.npc_knowledge_cards import build_module_npc_cards
+            _rp2 = _P2(result)
+            _mh = (_rp2 if _rp2.is_dir() else _rp2.parent) / "module.html"
+            if _mh.exists():
+                _html = _mh.read_text(encoding="utf-8")
+                if "NPC Knowledge Reference" not in _html:
+                    _cards = build_module_npc_cards(_html, mission)
+                    if _cards:
+                        _anchor = _html.find('<div style="margin:24px 0;border-top:3px solid #1a1a2e;')
+                        if _anchor == -1:
+                            _anchor = _html.rfind("</body>")
+                        _html = (_html + _cards) if _anchor == -1 else (_html[:_anchor] + _cards + _html[_anchor:])
+                        _mh.write_text(_html, encoding="utf-8")
+                        logger.info("[MODULE] NPC knowledge cards injected into module.html")
+        except Exception as _npc_err:
+            logger.warning(f"[MODULE] NPC card injection failed: {_npc_err}")
+        # Skill Check Cues (contextual setup + success/fail narration) for the
+        # checks in the module. Idempotent. Non-fatal on failure.
+        try:
+            from pathlib import Path as _P3
+            from src.mission_builder.scene_dialogs import inject_skill_check_cues
+            _rp3 = _P3(result)
+            _mh3 = (_rp3 if _rp3.is_dir() else _rp3.parent) / "module.html"
+            if _mh3.exists():
+                await inject_skill_check_cues(_mh3, mission)
+        except Exception as _cue_err:
+            logger.warning(f"[MODULE] Skill Check Cues injection failed: {_cue_err}")
+        await set_pipeline_phase(run.run_id, "completed", output_path=str(result))
         return result
     except asyncio.CancelledError:
         await set_pipeline_phase(run.run_id, "cancelled")
@@ -342,7 +404,10 @@ async def _generate_module_routed(mission: dict, player_name: str = "") -> Optio
     def _out_dir(label: str) -> _Path:
         safe = _re.sub(r"[^\w\s-]", "", mission.get("title") or label).strip().replace(" ", "_")[:50] or label
         base = _Path(__file__).resolve().parent.parent.parent / "generated_modules"
-        return base / f"{safe}_{_dt.now().strftime('%Y%m%d_%H%M%S')}"
+        _mid = mission.get("id") or mission.get("mission_id")
+        mid_tag = f"_id{int(_mid)}" if _mid else ""
+        ts = _dt.now().strftime('%Y%m%d_%H%M%S_%f')[:19]
+        return base / f"{safe}{mid_tag}_{ts}"
 
     raw_type = (mission.get("type") or mission.get("mission_type") or "").lower().strip()
 

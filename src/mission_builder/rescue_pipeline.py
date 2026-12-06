@@ -12,11 +12,11 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -34,7 +34,6 @@ from src.mission_builder.monster_roster import logical_enemy_roster_for_mission
 OUTPUT_BASE = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 _RESCUE_KEYWORDS = {
     "rescue", "extract", "save", "evacuate", "recover survivor", "hostage",
@@ -58,6 +57,8 @@ SUBTYPES = {
     "battlefield_pullout": {"mode": "active", "label": "Battlefield Pullout"},
     "missing_person": {"mode": "aftermath", "label": "Missing-Person Recovery"},
 }
+
+_RESCUE_DUNGEON_SUBTYPES = {"captive_extraction", "prison_break", "cursed_ritual"}
 
 TARGET_TYPES = [
     "individual NPC/person",
@@ -187,7 +188,14 @@ def _specificity_score(plan: Dict[str, Any], context: Dict[str, Any]) -> int:
 def _is_generic_plan(plan: Dict[str, Any], context: Dict[str, Any]) -> bool:
     blob = json.dumps(plan, ensure_ascii=False).lower()
     has_context = bool(context.get("canon_terms") or context.get("stakes"))
-    return (has_context and _specificity_score(plan, context) < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
+    score = _specificity_score(plan, context)
+    if has_context and score >= 3:
+        # Anchored in mission canon -- markers alone cannot reject it. The
+        # fallback fields merged into partial LLM plans contain some of our own
+        # markers, so a marker hit on an anchored plan is self-poisoning, not
+        # a signal the plan is generic.
+        return False
+    return (has_context and score < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
 
 
 def _party_strength() -> Dict[str, Any]:
@@ -305,11 +313,37 @@ def _mode(subtype: str) -> str:
 
 
 def _needs_map(subtype: str) -> bool:
-    return _mode(subtype) == "active"
+    return True  # all rescue subtypes get a map — active gets combat map, aftermath gets site map
+
+
+_RESCUE_MAP_TYPE: dict = {
+    "captive_extraction":   "dungeon",
+    "prison_break":         "dungeon",
+    "cursed_ritual":        "dungeon",
+    "hostage_negotiation":  "interior",
+    "medical_extraction":   "interior",
+    "disaster_area":        "exterior",
+    "battlefield_pullout":  "exterior",
+    "cleanup_rescue":       "street",
+    "missing_person":       "interior",
+}
+
+
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
 
 
 async def _ollama(prompt: str, tokens: int = 1200) -> str:
-    payload = {"model": OLLAMA_MODEL, "messages": [{"role": "user", "content": prompt}], "stream": False, "options": {"temperature": 0.85, "num_predict": tokens}}
+    payload = {"model": OLLAMA_MODEL, "messages": [{"role": "user", "content": prompt}], "stream": False, "options": {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)}}
     try:
         from src.resource_cop import wait_for_ollama_turn
 
@@ -319,7 +353,7 @@ async def _ollama(prompt: str, tokens: int = 1200) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=180.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -506,96 +540,31 @@ Return JSON only:
     "special": "what makes this threat unique in a rescue context"
   }}
 }}"""
-    data = _parse_json(await _ollama(prompt))
+    data = None
+    for attempt in range(3):
+        data = _parse_json(await _ollama(prompt))
+        if data:
+            break
+        logger.warning(f"[RESCUE] LLM returned no usable plan (attempt {attempt + 1}/3) for '{mission.get('title', 'Rescue')}'")
+        await asyncio.sleep(2)
+    if not data:
+        logger.warning("[RESCUE] LLM unavailable after retries; using mission-faithful fallback")
     return _normalize_plan(data, mode, roles, target, location, mission)
 
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[RESCUE] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[RESCUE] A1111 unavailable after 10 attempts")
-    return False
-
-
-_RESCUE_MAP_STYLE = {
-    "captive_extraction":   "Interior Objects Table Map, captive holding area, locked rooms, guard posts, extraction corridor, chokepoint entry",
-    "hostage_negotiation":  "Interior Objects Table Map, negotiation room floor plan, open central space, multiple exits, cover positions, tension chokepoints",
-    "disaster_area":        "Town Exterior Objects Table Map, disaster site, collapsed structures, rubble fields, hazard zones, rescue access paths, debris scatter",
-    "cleanup_rescue":       "Town Exterior Objects Table Map, aftermath site, collapsed buildings, debris, survivor shelter areas, safe paths marked",
-    "medical_extraction":   "Interior Objects Table Map, medical extraction site, treatment area, narrow corridors, emergency exits, stretcher routes",
-    "prison_break":         "Dungeon Interior Objects Table Map, prison cell block, locked cell doors, guard post, central walkway, emergency exits, armory alcove",
-    "cursed_ritual":        "Dungeon Interior Objects Table Map, ritual chamber, arcane circle on floor, altar, collapsed pillars, containment wards, dark passages",
-    "battlefield_pullout":  "Big Town Exterior Objects Table Map, active battlefield, extraction route, cover positions, fallen fighters, rally point, exit path",
-    "missing_person":       "Town Exterior Objects Table Map, search area, district streets, alley entrances, last known locations marked, scatter objects",
-}
-
-_RESCUE_DUNGEON_SUBTYPES = {"captive_extraction", "hostage_negotiation", "medical_extraction", "prison_break", "cursed_ritual"}
-
 async def _generate_map(subtype: str, location: Dict[str, Any], out_dir: Path) -> Optional[Path]:
     out = out_dir / "rescue_map.png"
-    import re
-    _raw_style = _RESCUE_MAP_STYLE.get(subtype, "rescue site, approach routes, extraction exit, cover positions")
-    is_dungeon = subtype in _RESCUE_DUNGEON_SUBTYPES or "dungeon" in _raw_style.lower()
-    _style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', _raw_style, count=1, flags=re.IGNORECASE).strip(', ')
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-    loc_desc = (location.get("description") or "")[:150]
-    prompt = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        _style,
-        f"{location.get('name')} {location.get('district')}",
-        loc_desc,
-        "high fantasy cyberpunk fusion",
-    ]))
-    payload = {"prompt": prompt, "negative_prompt": "characters, people, isometric, perspective, watermark, text", "width": 1024, "height": 1024, "steps": 20, "cfg_scale": 1.0, "sampler_name": "Euler", "seed": -1}
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    from src.news_feed import a1111_lock
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    _vtt_context = {"title": location.get("name"), "location": location, "prompt": prompt, "kind": "rescue interior fort"}
-    for map_attempt in range(1, 11):
-        try:
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("rescue_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[RESCUE] A1111 deferred by resource cop: {decision.reason}")
-                save_vtt_battlemap(out, None, context=_vtt_context)
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            save_vtt_battlemap(out, images[0], context=_vtt_context)
-            return out
-        except Exception as e:
-            logger.warning(f"[RESCUE] Map generation attempt {map_attempt}/10 failed: {e}")
-            if map_attempt < 10:
-                _backoff = min(30 * map_attempt, 120)
-                logger.info(f"[RESCUE] Retrying map in {_backoff}s…")
-                await asyncio.sleep(_backoff)
-    logger.error("[RESCUE] Map generation failed after 10 attempts — using deterministic fallback")
-    save_vtt_battlemap(out, None, context=_vtt_context)
-    return out
-
+    from src.battle_map_library import copy_library_map_for_mission
+    map_type = _RESCUE_MAP_TYPE.get(subtype, "")
+    return copy_library_map_for_mission(
+        {"faction": location.get("faction", "")},
+        out,
+        mission_type="rescue",
+        location_name=location.get("name", ""),
+        district=location.get("district", ""),
+        description=f"{subtype} {location.get('description', '')}",
+        map_type=map_type,
+    )
 
 def _e(s: Any) -> str:
     import html
@@ -644,7 +613,14 @@ def render_rescue_module(mission: dict, subtype: str, roles: Dict[str, str], tar
     body += _card("Condition Track", _table(CONDITION_TRACK), "#7b1e1e")
     body += _card("Scenes", f"<ol>{scenes}</ol><h3>Hazards / Pressures</h3><ul>{pressures}</ul>", "#555")
     if plan.get("scene_skill_checks"):
-        sc_rows = [(c.get("scene", ""), f"{c.get('skill', '')} | Fail: {c.get('consequence', '')}") for c in plan["scene_skill_checks"]]
+        sc_rows = [
+            (c.get("scene", ""),
+             f"{c.get('skill', '')} | "
+             f"Setup: {c.get('setup') or 'Attempt the check to clear this beat of the rescue.'} | "
+             f"On Success: {c.get('success') or 'the beat goes clean -- the team keeps the clock and moves on.'} | "
+             f"On Failure: {c.get('consequence', '')}")
+            for c in plan["scene_skill_checks"]
+        ]
         body += _card("Scene Skill Checks", _table(sc_rows), "#3a6898")
     cstat = plan.get("captor_stat_block") or {}
     if cstat and cstat.get("name") and cstat.get("cr") != "—":
@@ -659,7 +635,9 @@ def render_rescue_module(mission: dict, subtype: str, roles: Dict[str, str], tar
     body += _card("Interviews", _table([("Survivor", plan["survivor_quote"]), ("Family", plan["family_quote"]), ("Official / faction", plan["official_quote"]), ("Party response", '<textarea rows="2" style="width:100%;font-family:inherit;"></textarea>')]), "#555")
     body += _card("News Cycle Seed", f'<p>{_e(plan["news_memory_seed"])}</p><p><strong>Angle options:</strong> {_e(", ".join(random.sample(NEWS_ANGLES, 3)))}</p>', "#8a5a1f")
     body += _card("Debrief", f'<p>{_e(plan["debrief"])}</p><p><strong>Condition result:</strong> <select><option>Safe for now</option><option>At risk</option><option>Injured / damaged</option><option>Critical</option><option>Lost / dead / unrecoverable</option></select></p><p><strong>Reporter pressure:</strong> <select><option>Respectful distance</option><option>Circling</option><option>Intrusive</option><option>Exploitative headline</option><option>Public backlash</option></select></p><textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Debrief notes..."></textarea>', "#2a6a2a")
-    return _page(title, body, roles["sponsor"])
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
+    return _page(title, body, roles["sponsor"], mission_id=mission.get("id"))
 
 
 def render_rescue_session(mission: dict, subtype: str, roles: Dict[str, str], target: Dict[str, str], plan: Dict[str, Any], strength: Dict[str, Any], map_path: Optional[Path], out_dir: Path) -> str:
@@ -672,7 +650,7 @@ def render_rescue_session(mission: dict, subtype: str, roles: Dict[str, str], ta
         body += _card("Map", _map_html(map_path, out_dir, fc, False), fc)
     body += _card("Scenes", f"<ol>{scenes}</ol>", "#555")
     body += _card("Condition / TNN", '<p><strong>Condition:</strong> <select><option>Safe for now</option><option>At risk</option><option>Injured / damaged</option><option>Critical</option><option>Lost / dead / unrecoverable</option></select></p><p><strong>TNN pressure:</strong> <select><option>Respectful distance</option><option>Circling</option><option>Intrusive</option><option>Exploitative headline</option><option>Public backlash</option></select></p><textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Session/interview notes..."></textarea>', "#7b1e1e")
-    return _page(title, body, roles["sponsor"])
+    return _page(title, body, roles["sponsor"], mission_id=mission.get("id"))
 
 
 def _safe_filename(text: str, maxlen: int = 50) -> str:
@@ -696,18 +674,32 @@ async def build_rescue_module(mission: dict, out_dir: Optional[Path] = None) -> 
     logger.info(f"[RESCUE] Building {title!r} | subtype={subtype} | mode={_mode(subtype)} | target={target['name']}")
 
     map_path = None
-    if _needs_map(subtype) and str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_map(subtype, location, out_dir)
-        else:
-            logger.warning("[RESCUE] A1111 not available - skipping map")
+    try:
+        map_path = await _generate_map(subtype, location, out_dir)
+    except Exception as _mpe:
+        logger.warning(f"[RESCUE] Map generation failed: {_mpe}")
 
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="rescue")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Rescue Map")
+    # Captor forces from the DB roster -> real stat blocks in Mimir/DDB.
+    # Aftermath-mode rescues have no active combatant, so those skip enrichment.
+    _c_enemies = []
+    if _mode(subtype) != "aftermath":
+        try:
+            from src.mission_builder.monster_roster import mission_enemy_entry as _mee
+            _rows = logical_enemy_roster_for_mission(
+                mission, count=2, prefer_faction_roles=True,
+                prefer_void=any(w in str(mission).lower() for w in ("void", "rift", "corrupt")),
+            )
+            _c_enemies = [_mee(m, count=1, notes=f"Captor force holding {target['name']}") for m in _rows or []]
+        except Exception as _mre:
+            logger.warning(f"[RESCUE] Captor enrichment skipped: {_mre}")
+    _enriched = await _me(_mimir_id or "", _c_enemies) if _c_enemies else []
     module_html = render_rescue_module(mission, subtype, roles, target, location, plan, strength, map_path, out_dir)
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms(_enriched, _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
     session_html = render_rescue_session(mission, subtype, roles, target, plan, strength, map_path, out_dir)
     (out_dir / "session.html").write_text(session_html, encoding="utf-8")
@@ -779,8 +771,8 @@ async def build_rescue_module(mission: dict, out_dir: Optional[Path] = None) -> 
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="RESCUE")
     except Exception as e:
         logger.warning(f"[RESCUE] Could not write module_slug: {e}")
 

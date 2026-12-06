@@ -2,7 +2,7 @@
 
 After every news bulletin is generated, this module scans the text for
 roster NPC names appearing near death/injury language. If detected:
-- Death → NPC is moved to the graveyard (npc_roster.json → npc_graveyard.json)
+- Death → NPC status set to "dead" in npcs table, queued in resurrection_queue
 - Injury → NPC status set to "injured" in roster
 - Major NPCs get queued for resurrection (2-7 day delay)
 
@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
 from src.log import logger
-from src.db_api import raw_query as _rq, raw_execute as _rx
+from src.db_api import raw_query as _rq, raw_execute as _rx, add_npc_history_event, get_npc_history_count, has_revealed_secrets
 
 DOCS_DIR       = Path(__file__).resolve().parent.parent / "campaign_docs"
 
@@ -79,13 +79,23 @@ _INJURY_RE = [re.compile(p, re.IGNORECASE) for p in _INJURY_PATTERNS]
 _CONTEXT_WINDOW = 200
 
 
+def _hist(npc: dict, body: str) -> None:
+    npc_id = npc.get("_db_id") or npc.get("id")
+    if npc_id:
+        add_npc_history_event(int(npc_id), body)
+    npc.setdefault("history", []).append(body)
+
+
 # ── Roster helpers ─────────────────────────────────────────────────────
 
 def _load_roster() -> List[Dict]:
     """Load alive/injured NPCs from MySQL."""
     try:
+        # SELECT * -- naming a subset left `secret`, `motivation`,
+        # `oracle_notes`, `rank` and `relationships` coming from the data_json
+        # mirror even though each is a real column.
         rows = _rq(
-            "SELECT name, faction, role, location, status, data_json FROM npcs "
+            "SELECT * FROM npcs "
             "WHERE status IN ('alive', 'injured', 'undead', 'doppelganger') ORDER BY name"
         ) or []
         npcs = []
@@ -96,9 +106,10 @@ def _load_roster() -> List[Dict]:
                     dj = json.loads(dj)
                 except Exception:
                     dj = {}
-            npc = {**dj, "name": row["name"], "faction": row["faction"],
-                   "role": row["role"], "location": row["location"],
-                   "status": row["status"], "_db_id": row.get("id")}
+            npc = dict(dj) if isinstance(dj, dict) else {}
+            npc.update({k: v for k, v in row.items()
+                        if k not in ("data_json", "appearance_json") and v is not None})
+            npc["_db_id"] = row.get("id")
             npcs.append(npc)
         return npcs
     except Exception as e:
@@ -120,10 +131,7 @@ def _save_roster(npcs: List[Dict]) -> None:
 def _load_graveyard() -> List[Dict]:
     """Load dead NPCs from MySQL."""
     try:
-        rows = _rq(
-            "SELECT name, faction, role, location, status, data_json FROM npcs "
-            "WHERE status = 'dead' ORDER BY name"
-        ) or []
+        rows = _rq("SELECT * FROM npcs WHERE status = 'dead' ORDER BY name") or []
         graveyard = []
         for row in rows:
             dj = row.get("data_json") or {}
@@ -132,9 +140,11 @@ def _load_graveyard() -> List[Dict]:
                     dj = json.loads(dj)
                 except Exception:
                     dj = {}
-            npc = {**dj, "name": row["name"], "faction": row["faction"],
-                   "role": row["role"], "location": row["location"],
-                   "status": "dead", "_db_id": row.get("id")}
+            npc = dict(dj) if isinstance(dj, dict) else {}
+            npc.update({k: v for k, v in row.items()
+                        if k not in ("data_json", "appearance_json") and v is not None})
+            npc["_db_id"] = row.get("id")
+            npc["status"] = "dead"
             graveyard.append(npc)
         return graveyard
     except Exception as e:
@@ -223,9 +233,9 @@ def _is_major_npc(npc: Dict) -> bool:
     # NPCs with secrets or rich history
     if npc.get("secret") and len(npc.get("secret", "")) > 20:
         return True
-    if len(npc.get("history", [])) >= 5:
+    if get_npc_history_count(npc.get("_db_id") or 0) >= 5:
         return True
-    if npc.get("revealed_secrets"):
+    if has_revealed_secrets(npc.get("_db_id") or 0):
         return True
 
     # NPCs with oracle notes (DM has marked them as important)
@@ -362,12 +372,13 @@ def apply_consequences(consequences: List[Dict]) -> List[str]:
 
             # Add death to history
             ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-            npc.setdefault("history", []).append(
-                f"[{ts}] DIED — narrated in news bulletin"
-            )
+            _hist(npc, f"[{ts}] DIED — narrated in news bulletin")
             npc["status"] = "dead"
             npc["death_date"] = ts
             npc["death_cause"] = f"News bulletin: {context[:200]}"
+            npc_id = npc.get("_db_id") or npc.get("id")
+            if npc_id:
+                _rx("UPDATE npcs SET death_cause=%s WHERE id=%s", (npc["death_cause"], npc_id))
 
             # Move to graveyard
             graveyard.append(npc)
@@ -404,9 +415,7 @@ def apply_consequences(consequences: List[Dict]) -> List[str]:
 
         elif ctype == "injury":
             ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-            npc.setdefault("history", []).append(
-                f"[{ts}] INJURED — narrated in news bulletin"
-            )
+            _hist(npc, f"[{ts}] INJURED — narrated in news bulletin")
             npc["status"] = "injured"
             roster_changed = True
 
@@ -527,12 +536,13 @@ def resurrect_npc(entry: Dict) -> Optional[Dict]:
 
     if random.random() < MAJOR_RAISE_DEAD_LOST_TO_TOWER_CHANCE:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-        npc.setdefault("history", []).append(
-            f"[{ts}] LOST TO THE TOWER - raise dead failed; soul unavailable."
-        )
+        _hist(npc, f"[{ts}] LOST TO THE TOWER - raise dead failed; soul unavailable.")
         npc["tower_absorbed"] = True
         npc["lost_to_tower"] = True
         npc["status"] = "dead"
+        npc_id = npc.get("_db_id") or npc.get("id")
+        if npc_id:
+            _rx("UPDATE npcs SET tower_absorbed=1 WHERE id=%s", (npc_id,))
         npc["oracle_notes"] = (
             npc.get("oracle_notes", "") +
             " Raise dead was funded, diamond secured, spell cast. The Tower kept them anyway."
@@ -561,9 +571,7 @@ def resurrect_npc(entry: Dict) -> Optional[Dict]:
     # Resurrect
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     npc["status"] = "alive"
-    npc.setdefault("history", []).append(
-        f"[{ts}] RESURRECTED — returned from death via divine/arcane intervention"
-    )
+    _hist(npc, f"[{ts}] RESURRECTED — returned from death via divine/arcane intervention")
     npc["resurrected_at"] = ts
 
     # Add to roster

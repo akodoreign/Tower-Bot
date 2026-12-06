@@ -27,8 +27,6 @@ from src.agents.base import BaseAgent, AgentConfig, AgentResponse, ModelType
 logger = logging.getLogger(__name__)
 
 DOCS_DIR = Path(__file__).resolve().parent.parent.parent / "campaign_docs"
-# city_gazetteer.json is the only permitted file-based read (no DB table yet)
-CITY_GAZETTEER = DOCS_DIR / "city_gazetteer.json"
 
 
 # ---------------------------------------------------------------------------
@@ -63,22 +61,22 @@ class FactCheckerMixin:
             try:
                 from src.db_api import raw_query as _rq
                 rows = _rq(
-                    "SELECT name, faction, role, status, location, data_json FROM npcs "
-                    "WHERE status IN ('alive', 'injured', 'undead', 'doppelganger') ORDER BY name"
+                    "SELECT id, name, faction, role, status, location, `rank`, motivation, species "
+                    "FROM npcs WHERE status IN ('alive', 'injured', 'undead', 'doppelganger') ORDER BY name"
                 )
                 npcs = []
                 for row in (rows or []):
-                    npc = {"name": row["name"], "faction": row["faction"],
-                           "role": row["role"], "status": row["status"],
-                           "location": row["location"]}
-                    dj = row.get("data_json") or {}
-                    if isinstance(dj, str):
-                        import json as _json
-                        try:
-                            dj = _json.loads(dj)
-                        except Exception:
-                            dj = {}
-                    npc.update(dj)
+                    npc = {
+                        "_db_id":     row["id"],
+                        "name":       row["name"],
+                        "faction":    row["faction"],
+                        "role":       row["role"],
+                        "status":     row["status"],
+                        "location":   row["location"],
+                        "rank":       row.get("rank") or "",
+                        "motivation": row.get("motivation") or "",
+                        "species":    row.get("species") or "",
+                    }
                     npcs.append(npc)
                 self._cache["roster"] = npcs
             except Exception:
@@ -91,21 +89,22 @@ class FactCheckerMixin:
             try:
                 from src.db_api import raw_query as _rq
                 rows = _rq(
-                    "SELECT name, faction, role, status, data_json FROM npcs "
-                    "WHERE status = 'dead' ORDER BY name"
+                    "SELECT id, name, faction, role, deceased_at, death_cause, `rank`, species "
+                    "FROM npcs WHERE status = 'dead' ORDER BY name"
                 )
                 npcs = []
                 for row in (rows or []):
-                    npc = {"name": row["name"], "faction": row["faction"],
-                           "role": row["role"], "status": "dead"}
-                    dj = row.get("data_json") or {}
-                    if isinstance(dj, str):
-                        import json as _json
-                        try:
-                            dj = _json.loads(dj)
-                        except Exception:
-                            dj = {}
-                    npc.update(dj)
+                    npc = {
+                        "_db_id":      row["id"],
+                        "name":        row["name"],
+                        "faction":     row["faction"],
+                        "role":        row["role"],
+                        "status":      "dead",
+                        "deceased_at": row.get("deceased_at"),
+                        "death_cause": row.get("death_cause") or "",
+                        "rank":        row.get("rank") or "",
+                        "species":     row.get("species") or "",
+                    }
                     npcs.append(npc)
                 self._cache["graveyard"] = npcs
             except Exception:
@@ -113,7 +112,7 @@ class FactCheckerMixin:
         return self._cache["graveyard"]
     
     def get_locations(self) -> Dict:
-        """Get city gazetteer from MySQL (falls back to file)."""
+        """Get city gazetteer from MySQL."""
         if "gazetteer" not in self._cache:
             try:
                 from src.db_api import raw_query as _rq
@@ -122,12 +121,9 @@ class FactCheckerMixin:
                     cj = rows[0]["content_json"]
                     self._cache["gazetteer"] = json.loads(cj) if isinstance(cj, str) else cj
                 else:
-                    raise ValueError("no gazetteer row")
-            except Exception:
-                try:
-                    self._cache["gazetteer"] = json.loads(CITY_GAZETTEER.read_text(encoding="utf-8"))
-                except Exception:
                     self._cache["gazetteer"] = {}
+            except Exception:
+                self._cache["gazetteer"] = {}
         return self._cache["gazetteer"]
     
     def get_arena_venues(self) -> List[Dict]:
@@ -345,7 +341,7 @@ class NewsEditorAgent(BaseAgent, FactCheckerMixin):
     
     def _get_config(self) -> AgentConfig:
         return AgentConfig(
-            model_name="qwen3-8b-slim:latest",
+            model_name="qwen3.6:35b-a3b",
             model_type=ModelType.LOCAL,
             timeout=180.0,
             max_retries=2,
@@ -442,7 +438,7 @@ class GossipEditorAgent(BaseAgent, FactCheckerMixin):
     
     def _get_config(self) -> AgentConfig:
         return AgentConfig(
-            model_name="qwen3-8b-slim:latest",
+            model_name="qwen3.6:35b-a3b",
             model_type=ModelType.LOCAL,
             timeout=180.0,
             max_retries=2,
@@ -541,7 +537,7 @@ class SportsColumnistAgent(BaseAgent, FactCheckerMixin):
     
     def _get_config(self) -> AgentConfig:
         return AgentConfig(
-            model_name="qwen3-8b-slim:latest",
+            model_name="qwen3.6:35b-a3b",
             model_type=ModelType.LOCAL,
             timeout=180.0,
             max_retries=2,
