@@ -36,23 +36,72 @@ from datetime import datetime
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+# Load .env before anything else — must happen before os.getenv calls
+from dotenv import dotenv_values as _dv
+for _k, _v in _dv(ROOT / ".env").items():
+    if _v is not None and _k not in os.environ:
+        os.environ[_k] = _v
+
 import httpx
+
+from src.db_api import raw_execute
+from src.battle_map_library import ensure_battle_maps_library_schema
 
 OUT_DIR  = ROOT / "campaign_docs" / "battle_maps" / "_downloaded"
 LOG_FILE = ROOT / "logs" / "battlemap_download.log"
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-_REDDIT_COOKIE  = os.getenv("REDDIT_COOKIE", "")
-_REDDIT_TOKEN   = os.getenv("REDDIT_TOKEN", "")   # token_v2 value (expires ~24h)
+# ---------------------------------------------------------------------------
+# Reddit auth — app-only OAuth from a "script" app (reddit.com/prefs/apps).
+# REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET in .env; each run gets its own token
+# (valid 1 h, renewed as needed). The old REDDIT_TOKEN was a browser session
+# token that expired after a day.
+# ---------------------------------------------------------------------------
 
-REDDIT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-}
-if _REDDIT_COOKIE:
-    REDDIT_HEADERS["Cookie"] = _REDDIT_COOKIE
-if _REDDIT_TOKEN:
-    REDDIT_HEADERS["Authorization"] = f"Bearer {_REDDIT_TOKEN}"
+TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+API_URL   = "https://oauth.reddit.com"
+
+_token: dict = {"value": "", "expires": 0.0}
+
+
+def _user_agent() -> str:
+    # Reddit asks for <platform>:<app id>:<version> (by /u/<username>)
+    return os.getenv(
+        "REDDIT_USER_AGENT",
+        "windows:towerbot-battlemaps:v2.0 (Tower of Last Chance campaign map library)",
+    )
+
+
+def reddit_credentials() -> tuple[str, str]:
+    return (os.getenv("REDDIT_CLIENT_ID", "").strip(),
+            os.getenv("REDDIT_CLIENT_SECRET", "").strip())
+
+
+def _client(**kwargs) -> httpx.AsyncClient:
+    """Every HTTP client comes from here (tests swap in a mock transport)."""
+    return httpx.AsyncClient(**kwargs)
+
+
+async def reddit_token(c: httpx.AsyncClient, *, force: bool = False) -> str:
+    """App-only OAuth token, reused until a minute before it expires."""
+    if not force and _token["value"] and time.time() < _token["expires"] - 60:
+        return _token["value"]
+    client_id, secret = reddit_credentials()
+    if not client_id or not secret:
+        raise RuntimeError("REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are not set in .env")
+    r = await c.post(
+        TOKEN_URL,
+        auth=(client_id, secret),
+        data={"grant_type": "client_credentials"},
+        headers={"User-Agent": _user_agent()},
+    )
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("access_token"):
+        raise RuntimeError(f"Reddit refused the token request: {data.get('error', 'no access_token')}")
+    _token["value"] = data["access_token"]
+    _token["expires"] = time.time() + float(data.get("expires_in", 3600))
+    return _token["value"]
 
 # ---------------------------------------------------------------------------
 # Map type keyword matching — post title → our map type
@@ -108,8 +157,13 @@ def log(msg: str) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     line = f"[{ts}] {msg}"
     print(line, flush=True)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    # A locked log file (another run, another account) must not kill the run —
+    # on the old PC a PermissionError here crashed every nightly run.
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 def slugify(text: str) -> str:
@@ -169,6 +223,80 @@ def extract_image_url(post: dict) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# DB registration — write every saved map to battle_maps_library immediately.
+# analyze_battle_maps.py fills in vision tags later; this ensures the DB
+# knows about every file the moment it lands on disk.
+# ---------------------------------------------------------------------------
+
+_DB_INIT_DONE = False
+
+def _db_ensure_table() -> None:
+    global _DB_INIT_DONE
+    if _DB_INIT_DONE:
+        return
+    try:
+        ensure_battle_maps_library_schema()
+        _DB_INIT_DONE = True
+    except Exception as e:
+        log(f"  [DB] Table init failed (non-fatal): {e}")
+
+
+# Heuristic defaults used until Claude vision analysis runs
+_HEURISTIC_DISTRICTS: dict[str, list[str]] = {
+    "street":    ["cobbleway_market", "markets_infinite", "neon_row", "hearthstone_district", "scrapworks", "grand_forum"],
+    "sewer":     ["grand_forum", "guild_spires", "archive_row", "sanctum_quarter", "cobbleway_market", "neon_row", "scrapworks", "ironworks", "shantytown_heights", "collapsed_plaza"],
+    "cave":      ["the_fringe", "collapsed_plaza", "ashfall_terraces", "shantytown_heights", "duskhollow"],
+    "dungeon":   ["the_reliquary", "night_pits", "outer_wall", "collapsed_plaza", "cult_corners"],
+    "tavern":    ["neon_row", "cobbleway_market", "hearthstone_district", "floating_bazaar", "coppergate"],
+    "office":    ["grand_forum", "guild_spires", "diplomats_row", "archive_row", "tower_of_last_chance"],
+    "temple":    ["sanctum_quarter", "temple_row", "cult_corners", "the_reliquary"],
+    "warehouse": ["scrapworks", "ironworks", "ember_ward", "markets_infinite"],
+    "arena":     ["night_pits", "grand_forum"],
+    "rooftop":   ["guild_spires", "scrapworks", "neon_row", "shantytown_heights"],
+    "prison":    ["night_pits", "outer_wall"],
+    "cistern":   ["sanctum_quarter", "archive_row", "the_fringe", "ashfall_terraces"],
+    "forge":     ["ironworks", "scrapworks", "ashfall_terraces"],
+}
+_HEURISTIC_MISSIONS: dict[str, list[str]] = {
+    "street":    ["ambush", "escort", "battle", "assassination", "strange_occurrences"],
+    "sewer":     ["infestation", "rescue", "heist", "discovery", "sabotage"],
+    "cave":      ["infestation", "discovery", "exploration", "rescue"],
+    "dungeon":   ["infestation", "heist", "rescue", "discovery", "assault"],
+    "tavern":    ["investigation", "negotiation", "gather", "ambush"],
+    "office":    ["heist", "infiltration", "investigation", "sabotage"],
+    "temple":    ["discovery", "puzzle", "first_contact", "strange_occurrences"],
+    "warehouse": ["heist", "ambush", "battle", "sabotage", "escort"],
+    "arena":     ["battle", "assassination", "strange_occurrences"],
+    "rooftop":   ["ambush", "assassination", "escort", "battle"],
+    "prison":    ["rescue", "heist", "infiltration", "assault"],
+    "cistern":   ["infestation", "discovery", "heist", "exploration"],
+    "forge":     ["sabotage", "heist", "battle", "infestation"],
+}
+
+import json as _json
+
+def _db_register(out_path: Path, mtype: str, score: int, title: str) -> None:
+    """Insert map into battle_maps_library with heuristic defaults. No-op if already exists."""
+    _db_ensure_table()
+    kb = out_path.stat().st_size // 1024
+    try:
+        raw_execute(
+            """INSERT IGNORE INTO battle_maps_library
+               (file_path, source, map_type, reddit_score, reddit_title,
+                suitable_districts, suitable_mission_types, file_size_kb)
+               VALUES (%s, 'downloaded', %s, %s, %s, %s, %s, %s)""",
+            (
+                str(out_path), mtype, score, title,
+                _json.dumps(_HEURISTIC_DISTRICTS.get(mtype, [])),
+                _json.dumps(_HEURISTIC_MISSIONS.get(mtype, [])),
+                kb,
+            ),
+        )
+    except Exception as e:
+        log(f"  [DB] Register failed (non-fatal): {e}")
+
+
+# ---------------------------------------------------------------------------
 # Reddit fetcher
 # ---------------------------------------------------------------------------
 
@@ -182,14 +310,16 @@ async def fetch_posts(
     if after:
         params["after"] = after
 
-    # oauth.reddit.com is the only endpoint that works with Bearer token
-    url = "https://oauth.reddit.com/r/battlemaps/top"
+    url = f"{API_URL}/r/battlemaps/top"
 
     try:
-        async with httpx.AsyncClient(
-            headers=REDDIT_HEADERS, timeout=30.0, follow_redirects=True
-        ) as c:
-            r = await c.get(url, params=params)
+        async with _client(timeout=30.0, follow_redirects=True) as c:
+            headers = {"User-Agent": _user_agent(), "Accept": "application/json"}
+            token = await reddit_token(c)
+            r = await c.get(url, params=params, headers={**headers, "Authorization": f"Bearer {token}"})
+            if r.status_code == 401:
+                token = await reddit_token(c, force=True)
+                r = await c.get(url, params=params, headers={**headers, "Authorization": f"Bearer {token}"})
             r.raise_for_status()
             data = r.json()
         children = data["data"]["children"]
@@ -203,9 +333,11 @@ async def fetch_posts(
 
 async def download_image(url: str, out_path: Path) -> bool:
     """Download a single image to out_path. Returns True on success."""
+    # No Authorization here: images live on i.redd.it, imgur and other hosts,
+    # and the Reddit token must only ever go to oauth.reddit.com.
     try:
-        async with httpx.AsyncClient(
-            headers={**REDDIT_HEADERS, "Accept": "image/*"},
+        async with _client(
+            headers={"User-Agent": _user_agent(), "Accept": "image/*"},
             timeout=60.0,
             follow_redirects=True,
         ) as c:
@@ -255,7 +387,7 @@ async def run(
                 log(f"  Size limit {max_gb}GB reached — stopping.")
                 return
 
-            posts, after = await fetch_posts(after=after, timeframe=tf)
+            posts, after = await fetch_posts(after=after, limit=100, timeframe=tf)
             if not posts:
                 break
             pages += 1
@@ -309,6 +441,7 @@ async def run(
                 if ok:
                     kb = out_path.stat().st_size // 1024
                     log(f"    -> saved {kb}KB")
+                    _db_register(out_path, mtype, score, title)
                     dl_ok += 1
                     counts[mtype] = counts.get(mtype, 0) + 1
                 else:
@@ -351,6 +484,10 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
+    if not all(reddit_credentials()):
+        log("REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are not set in .env - "
+            "create a 'script' app at https://www.reddit.com/prefs/apps")
+        sys.exit(2)
     tf = [t.strip() for t in args.timeframe.split(",") if t.strip()] or None
     asyncio.run(run(
         min_score=args.min_score,

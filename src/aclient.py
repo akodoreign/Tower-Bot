@@ -1,10 +1,10 @@
-﻿import os
+import os
 import discord
 import asyncio
 import random
 from typing import List, Dict, Optional
 
-from src import personas
+from src import gpu_queue, personas
 from src.log import logger
 from src.providers import ProviderManager, ProviderType, ModelInfo
 from utils.message_utils import send_split_message
@@ -29,7 +29,7 @@ from src.news_integration import post_editorial_bulletin, EditorType
 from src.expandable_bulletin import create_bulletin_message, make_bulletin_view
 from src.bounty_board import (
     should_post_bounty, generate_bounty_post,
-    format_bounty_news_bulletin, check_bounty_expirations, _save_bounties, _load_bounties,
+    format_bounty_news_bulletin, check_bounty_expirations,
 )
 from src.tower_economy import react_to_bulletin, format_towerbay_embeds
 from src.bulletin_embeds import wrap_bulletin
@@ -47,8 +47,34 @@ from src.mission_board import (post_mission, check_expirations, check_claims,
                                post_calendar_triggered_mission)
 from src.faction_calendar import get_pending_mission_spawns, mark_mission_spawned
 from src.competitions.post_competition import check_competition_tick
+from src.pc_sim import simulate_pc_personal_claims, simulate_pc_personal_completions
 
 load_dotenv()
+
+
+def _peak_power_delay_seconds() -> int:
+    """Seconds until the WEEKDAY 4-9pm peak-rate window ends (0 if outside it).
+
+    Peak electricity pricing (89c/kWh) applies Mon-Fri 16:00-21:00; weekends
+    are exempt. A1111 image generation is the biggest discretionary GPU draw,
+    so the image loops wait the window out. A small jitter avoids every loop
+    waking at exactly 21:00."""
+    from datetime import datetime
+    now = datetime.now()
+    if now.weekday() >= 5:  # Saturday/Sunday exempt
+        return 0
+    if 16 <= now.hour < 21:
+        end = now.replace(hour=21, minute=0, second=0, microsecond=0)
+        return max(0, int((end - now).total_seconds())) + random.randint(60, 600)
+    return 0
+
+
+class _PlayerFirstTree(discord.app_commands.CommandTree):
+    """Slash commands run in their own task; mark it so its GPU turns go ahead of loop work."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        gpu_queue.mark_player_facing()
+        return True
 
 
 class DiscordClient(discord.Client):
@@ -59,7 +85,7 @@ class DiscordClient(discord.Client):
         super().__init__(intents=intents)
 
         # Slash command tree — created here so setup_hook can sync it
-        self.tree = discord.app_commands.CommandTree(self)
+        self.tree = _PlayerFirstTree(self)
 
         # Initialize provider manager
         self.provider_manager = ProviderManager()
@@ -108,6 +134,15 @@ class DiscordClient(discord.Client):
 
     async def setup_hook(self) -> None:
         """Called once after login, before on_ready. Syncs slash commands to the guild."""
+        # Register this loop so Flask Mimir routes submit to it instead of spinning new loops
+        try:
+            from src.mimir_client import register_bot_loop
+            register_bot_loop(asyncio.get_running_loop())
+        except Exception:
+            pass
+        # Same for GPU work from worker threads (e.g. the pretty-map pass)
+        from src.gpu_queue import register_loop as register_gpu_loop
+        register_gpu_loop(asyncio.get_running_loop())
         if self._sync_guild_id:
             guild = discord.Object(id=self._sync_guild_id)
             self.tree.copy_global_to(guild=guild)
@@ -120,6 +155,12 @@ class DiscordClient(discord.Client):
 
     async def process_messages(self):
         """Process queued messages in the background."""
+        # on_ready fires again when Discord can't resume a session; starting
+        # here twice would run every loop below twice.
+        if getattr(self, "_loops_started", False):
+            logger.info("🔁 on_ready again (new gateway session); background loops already running")
+            return
+        self._loops_started = True
         # Keep dashboard Discord status fresh independent of mission generation.
         loop = asyncio.get_running_loop()
         loop.create_task(self.discord_heartbeat_loop())
@@ -131,10 +172,17 @@ class DiscordClient(discord.Client):
         loop.create_task(self.story_image_loop())
         loop.create_task(self.npc_portrait_loop())
         loop.create_task(self.npc_lifecycle_loop())
+        loop.create_task(self.party_lifecycle_loop())
+        loop.create_task(self.social_pulse_loop())
         loop.create_task(self.character_monitor_loop())
         loop.create_task(self._self_learning_loop())
         loop.create_task(db_backup_loop())
         loop.create_task(self.ad_loop())
+        loop.create_task(self.towerbot_world_shop_loop())
+        loop.create_task(self.towerbot_item_art_loop())
+        from src.comfy_client import studio_gate_loop
+        loop.create_task(studio_gate_loop())
+        loop.run_in_executor(None, self._warm_up_npu)
 
         while True:
             if self.current_channel is not None:
@@ -142,12 +190,66 @@ class DiscordClient(discord.Client):
                     async with self.current_channel.typing():
                         message, user_message = await self.message_queue.get()
                         try:
-                            await self.send_message(message, user_message)
+                            with gpu_queue.player_facing():
+                                await self.send_message(message, user_message)
                         except Exception as e:
                             logger.exception(f"Error while processing message: {e}")
                         finally:
                             self.message_queue.task_done()
             await asyncio.sleep(1)
+
+    @staticmethod
+    def _warm_up_npu() -> None:
+        """Compile the NPU models and start the RAG embedding build off the event loop."""
+        try:
+            from src import image_check, tower_rag
+            image_check.warm_up()
+            for include_rules in (False, True):
+                tower_rag._ensure_index(include_rules)
+        except Exception as e:
+            logger.warning(f"NPU warm-up failed (search and image checks fall back): {e}")
+
+    def _beat(self, name: str, ok: bool = True, note: str = "") -> None:
+        """Record a background-loop heartbeat (see src/loop_health.py). Safe no-op
+        on failure so instrumentation can never take a loop down."""
+        try:
+            from src.loop_health import record_loop_heartbeat
+            record_loop_heartbeat(name, ok=ok, note=note)
+        except Exception:
+            pass
+
+    async def towerbot_world_shop_loop(self):
+        """Send queued web-only TowerBot purchase requests to the DM."""
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                from src.towerbot_world_shop import process_purchase_dm_queue
+                sent = await process_purchase_dm_queue(self)
+                if sent:
+                    logger.info(f"TowerBot world shop DM request(s) sent: {sent}")
+            except Exception as e:
+                logger.warning(f"TowerBot world shop loop error: {e}")
+                self._beat("towerbot_world_shop", ok=False, note=str(e)[:120])
+            else:
+                self._beat("towerbot_world_shop")
+            await asyncio.sleep(60)
+
+    async def towerbot_item_art_loop(self):
+        """Generate fallback item art once daily for TowerBot web stock."""
+        await self.wait_until_ready()
+        await asyncio.sleep(5 * 60)
+        while not self.is_closed():
+            try:
+                from src.towerbot_item_art import run_daily_item_art_if_due
+                made = await run_daily_item_art_if_due()
+                if made:
+                    logger.info(f"TowerBot item art generated: {made}")
+            except Exception as e:
+                logger.warning(f"TowerBot item art loop error: {e}")
+                self._beat("towerbot_item_art", ok=False, note=str(e)[:120])
+            else:
+                self._beat("towerbot_item_art")
+            await asyncio.sleep(30 * 60)
 
     async def discord_heartbeat_loop(self):
         """Refresh the dashboard Discord heartbeat even when other loops are busy."""
@@ -163,6 +265,7 @@ class DiscordClient(discord.Client):
                 })
             except Exception:
                 pass
+            self._beat("discord_heartbeat")
             await asyncio.sleep(60)
 
     async def _dispatch_calendar_bulletins(self, channel, source_label: str) -> int:
@@ -303,6 +406,7 @@ class DiscordClient(discord.Client):
                 channel = self.get_channel(int(discord_channel_id))
                 if channel is None:
                     logger.warning(f"📰 News feed: channel {discord_channel_id} not found — skipping.")
+                    self._beat("news_feed", ok=False, note="channel not found")
                     continue
 
                 # 35% chance to use new agent-based editorial system
@@ -441,8 +545,10 @@ class DiscordClient(discord.Client):
                 except Exception as e:
                     logger.exception(f"📰 News type daily refresh error: {e}")
 
+                self._beat("news_feed")
             except Exception as e:
                 logger.exception(f"📰 News feed error: {e}")
+                self._beat("news_feed", ok=False, note=str(e)[:120])
 
     async def mission_board_loop(self):
         """Post missions to the dedicated board channel, check expirations hourly."""
@@ -508,48 +614,83 @@ class DiscordClient(discord.Client):
             await asyncio.sleep(60)  # tick every minute
             elapsed += 60
             tick_count += 1
+            self._beat("mission_board")
 
             # Check dashboard module-gen queue (written by /api/claim-mission)
             try:
-                from src.db_api import get_global_state, set_global_state
-                _claim_queue = get_global_state("dashboard_claim_queue") or []
-                if _claim_queue and isinstance(_claim_queue, list):
-                    _item = _claim_queue.pop(0)
-                    set_global_state("dashboard_claim_queue", _claim_queue)
+                from src.db_api import (
+                    claim_next_dashboard_claim_job,
+                    claim_next_module_generation_job,
+                    finish_dashboard_claim_job,
+                    finish_module_generation_job,
+                    get_global_state,
+                    set_global_state,
+                )
+                _claim_job = claim_next_dashboard_claim_job()
+                if _claim_job:
                     try:
                         from src.mission_board import handle_dashboard_claim
-                        await handle_dashboard_claim(
-                            int(_item["mission_id"]),
-                            _item.get("claimer", "DM Dashboard"),
+                        ok = await handle_dashboard_claim(
+                            int(_claim_job["mission_id"]),
+                            _claim_job.get("claimer", "DM Dashboard"),
                             client=self,
                         )
+                        finish_dashboard_claim_job(int(_claim_job["id"]), bool(ok), "" if ok else "Claim handler returned false")
                     except Exception as _claim_e:
-                        logger.warning(f"⚔️ Dashboard claim queue item failed: {_claim_e}")
+                        finish_dashboard_claim_job(int(_claim_job["id"]), False, str(_claim_e))
+                        logger.warning(f"⚔️ Dashboard claim job failed: {_claim_e}")
 
-                _queue = get_global_state("module_gen_queue") or []
-                if _queue and isinstance(_queue, list):
-                    _active = get_global_state("module_gen_active")
-                    if not _active:
-                        _item = _queue.pop(0)
-                        set_global_state("module_gen_queue", _queue)
-                        set_global_state("module_gen_active", _item["mission_id"])
-                        from src.mission_board import _load_missions
-                        _missions = _load_missions()
-                        _mission = next((m for m in _missions if m.get("id") == _item["mission_id"]), None)
-                        if _mission:
-                            _claimer = _item.get("claimer", "DM Dashboard")
-                            _client_ref = self
-                            from src.cogs.module_gen import generate_and_post_module
-                            async def _run_gen(_m=_mission, _c=_claimer):
-                                try:
-                                    await generate_and_post_module(_m, _c, _client_ref)
-                                finally:
-                                    await asyncio.to_thread(set_global_state, "module_gen_active", None)
-                            asyncio.get_running_loop().create_task(_run_gen())
-                            logger.info(f"📖 Module gen started from dashboard: '{_mission.get('title','?')}' for {_claimer}")
-                        else:
-                            logger.warning(f"📖 Module gen queue: mission ID {_item['mission_id']} not found in DB")
-                            set_global_state("module_gen_active", None)
+                # Legacy dashboard_claim_queue via global_state removed — durable job table above handles all claims
+
+                _module_job = None if get_global_state("module_gen_active") else claim_next_module_generation_job()
+                if _module_job:
+                    set_global_state("module_gen_active", _module_job["mission_id"])
+                    from src.mission_board import _load_mission_by_id
+                    _mission = _load_mission_by_id(int(_module_job["mission_id"]))
+                    if _mission:
+                        _claimer = _module_job.get("claimer", "DM Dashboard")
+                        _client_ref = self
+                        _job_id = int(_module_job["id"])
+                        from src.cogs.module_gen import generate_and_post_module
+                        async def _run_gen_job(_m=_mission, _c=_claimer, _jid=_job_id):
+                            try:
+                                set_global_state(f"dashboard_claim_status:{int(_m.get('id') or 0)}", {
+                                    "state": "generating",
+                                    "mission_id": int(_m.get("id") or 0),
+                                    "module_job_id": _jid,
+                                    "title": _m.get("title", "Unknown Mission"),
+                                    "message": "Module generation is running",
+                                })
+                                await generate_and_post_module(_m, _c, _client_ref)
+                                _updated = _load_mission_by_id(int(_m.get("id") or 0)) or {}
+                                finish_module_generation_job(_jid, True, module_slug=_updated.get("module_slug", ""))
+                                set_global_state(f"dashboard_claim_status:{int(_m.get('id') or 0)}", {
+                                    "state": "complete",
+                                    "mission_id": int(_m.get("id") or 0),
+                                    "module_job_id": _jid,
+                                    "title": _m.get("title", "Unknown Mission"),
+                                    "message": "Module generation finished",
+                                    "module_slug": _updated.get("module_slug", ""),
+                                })
+                            except Exception as gen_exc:
+                                finish_module_generation_job(_jid, False, str(gen_exc))
+                                set_global_state(f"dashboard_claim_status:{int(_m.get('id') or 0)}", {
+                                    "state": "failed",
+                                    "mission_id": int(_m.get("id") or 0),
+                                    "module_job_id": _jid,
+                                    "title": _m.get("title", "Unknown Mission"),
+                                    "message": f"Module generation failed: {gen_exc}",
+                                })
+                                logger.exception(f"📖 Module generation job failed for '{_m.get('title', '?')}': {gen_exc}")
+                            finally:
+                                await asyncio.to_thread(set_global_state, "module_gen_active", None)
+                        asyncio.get_running_loop().create_task(_run_gen_job())
+                        logger.info(f"📖 Module generation job #{_job_id} started: '{_mission.get('title','?')}' for {_claimer}")
+                    else:
+                        finish_module_generation_job(int(_module_job["id"]), False, f"Mission ID {_module_job['mission_id']} not found")
+                        set_global_state("module_gen_active", None)
+
+                # Legacy module_gen_queue via global_state removed — durable module_generation_jobs table above handles all jobs
             except Exception as _e:
                 logger.warning(f"📖 Module gen queue check error: {_e}")
 
@@ -590,6 +731,10 @@ class DiscordClient(discord.Client):
                     logger.info("📋   ✓ check_claims done")
                     await check_npc_completions(channel, client=self)
                     logger.info("📋   ✓ check_npc_completions done")
+                    await simulate_pc_personal_claims(channel, client=self)
+                    logger.info("📋   ✓ simulate_pc_personal_claims done")
+                    await simulate_pc_personal_completions(channel, client=self)
+                    logger.info("📋   ✓ simulate_pc_personal_completions done")
                     await check_bounty_expirations(channel)
                     logger.info("📋   ✓ check_bounty_expirations done")
                     await check_personal_rescissions(channel, client=self)
@@ -642,9 +787,6 @@ class DiscordClient(discord.Client):
                         if bounty:
                             msg = await channel.send(bounty["body"])
                             bounty["message_id"] = msg.id
-                            all_bounties = _load_bounties()
-                            all_bounties.append(bounty)
-                            _save_bounties(all_bounties)
                             logger.info(f"🎯 Bounty posted to mission board: {bounty['id']}")
                             # Fire news bulletin to news channel
                             news_channel_id = os.getenv("DISCORD_CHANNEL_ID")
@@ -665,6 +807,15 @@ class DiscordClient(discord.Client):
                     logger.info("📋   ✓ post_mission returned")
                 except Exception as e:
                     logger.exception(f"📋 Trickle mission error: {e}")
+
+                # Every trickle also attempt a guild sub-contracted mission
+                try:
+                    from src.mission_board import post_subcontract_mission
+                    posted = await post_subcontract_mission(channel)
+                    logger.info(f"📋 [SUB] Subcontract trickle: {'posted' if posted else 'skipped'}")
+                except Exception as e:
+                    logger.exception(f"📋 [SUB] Subcontract trickle error: {e}")
+
                 # Always reset timer whether we posted or were at cap —
                 # but use a shorter retry interval if the board was at cap
                 from src.mission_board import _count_active_normal, MAX_ACTIVE_NORMAL
@@ -711,6 +862,7 @@ class DiscordClient(discord.Client):
         while not self.is_closed():
             await asyncio.sleep(60)
             elapsed += 60
+            self._beat("personal_missions")
 
             characters = _load_characters()  # reload in case file updated
             for char in characters:
@@ -797,13 +949,16 @@ class DiscordClient(discord.Client):
                     reminder = random.choice(REMINDERS)
                     await channel.send(embed=wrap_bulletin(reminder, "reminder"), view=make_bulletin_view(reminder, "reminder", source_attribution="Tower Oracle"))
                     logger.info("💬 Chat reminder posted")
+                self._beat("chat_reminder")
             except Exception as e:
                 logger.warning(f"💬 Chat reminder error: {e}")
+                self._beat("chat_reminder", ok=False, note=str(e)[:120])
 
             await asyncio.sleep(random.randint(MIN_INTERVAL, MAX_INTERVAL))
 
     async def story_image_loop(self):
-        """Post a story arc image to the news channel once on startup then every 2-4 hours."""
+        """Post a story arc image to the news channel every 5-8 hours.
+        Pauses during the weekday 4-9pm peak power window."""
         import discord as _discord
         import io
 
@@ -813,35 +968,16 @@ class DiscordClient(discord.Client):
 
         await self.wait_until_ready()
 
-        # Wait for A1111 to be fully ready — it can take a minute after Stability Matrix launches it
-        A1111_URL = os.getenv("A1111_URL", "http://127.0.0.1:7860")
-        import httpx
-        logger.info("🖼️ Waiting for A1111 to be ready...")
+        # Wait for ComfyUI (the "ComfyUI Headless" task starts it at logon)
+        from src.comfy_client import is_ready as _comfy_ready
+        logger.info("🖼️ Waiting for ComfyUI to be ready...")
         for _ in range(20):  # up to ~3 minutes
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    r = await client.get(f"{A1111_URL}/sdapi/v1/sd-models")
-                    if r.status_code == 200:
-                        logger.info("🖼️ A1111 is ready — story image loop starting")
-                        break
-            except Exception:
-                pass
+            if await _comfy_ready():
+                logger.info("🖼️ ComfyUI is ready — story image loop starting")
+                break
             await asyncio.sleep(10)
         else:
-            logger.warning("🖼️ A1111 not reachable after 3 minutes — story image loop will try anyway")
-
-        # Disable A1111's built-in watermark stamp once at startup.
-        # Doing this here (not per-request via override_settings) avoids 500 errors
-        # on A1111 builds that don't support per-request setting overrides.
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.post(
-                    f"{A1111_URL}/sdapi/v1/options",
-                    json={"enable_watermark": False},
-                )
-            logger.info("🖼️ A1111 watermark disabled via /sdapi/v1/options")
-        except Exception as _we:
-            logger.warning(f"🖼️ Could not disable A1111 watermark: {_we}")
+            logger.warning("🖼️ ComfyUI not reachable after 3 minutes — story image loop will try anyway")
 
         # Wait for a few bulletins to post first so there's memory to draw from
         await asyncio.sleep(3 * 60)  # 3 minutes after startup
@@ -849,6 +985,12 @@ class DiscordClient(discord.Client):
         logger.info("🖼️ City scene loop started")
 
         while not self.is_closed():
+            # Weekday 4-9pm peak power window: no discretionary image generation.
+            _peak = _peak_power_delay_seconds()
+            if _peak:
+                logger.info(f"🔌 Peak-rate window (Mon-Fri 4-9pm) — story images resume in {_peak // 60}m")
+                await asyncio.sleep(_peak)
+                continue
             try:
                 channel = self.get_channel(int(discord_channel_id))
                 if channel:
@@ -865,19 +1007,24 @@ class DiscordClient(discord.Client):
                         )
                         embed.set_image(url="attachment://undercity_scene.png")
                         await channel.send(file=file, embed=embed)
-                        logger.info("🖼️ Story image posted via local A1111")
+                        logger.info("🖼️ Story image posted via ComfyUI")
+                        self._beat("story_images")
                         interval = next_image_interval_seconds()
                         logger.info(f"🖼️ Next story image in {interval // 3600}h {(interval % 3600) // 60}m")
                         await asyncio.sleep(interval)
                     else:
                         logger.warning("🖼️ A1111 returned no image — retrying in 10 minutes")
+                        self._beat("story_images", ok=False, note="A1111 returned no image")
                         await asyncio.sleep(600)
             except Exception as e:
                 logger.warning(f"🖼️ Story image loop error: {e!r} — retrying in 10 minutes")
+                self._beat("story_images", ok=False, note=str(e)[:120])
                 await asyncio.sleep(600)
 
     async def npc_portrait_loop(self):
-        """Post NPC character bio portraits every 5-7 hours — separate from scene images."""
+        """Post NPC character bio portraits every 6-9 hours — separate from scene
+        images. Pauses during the weekday 4-9pm peak power window. Player-character
+        portraits are disabled (news_feed.generate_npc_portrait)."""
         import discord as _discord
         import io, random
 
@@ -900,6 +1047,12 @@ class DiscordClient(discord.Client):
         }
 
         while not self.is_closed():
+            # Weekday 4-9pm peak power window: no discretionary image generation.
+            _peak = _peak_power_delay_seconds()
+            if _peak:
+                logger.info(f"🔌 Peak-rate window (Mon-Fri 4-9pm) — NPC portraits resume in {_peak // 60}m")
+                await asyncio.sleep(_peak)
+                continue
             try:
                 channel = self.get_channel(int(discord_channel_id))
                 if channel:
@@ -988,8 +1141,10 @@ class DiscordClient(discord.Client):
                             f"📅 Startup calendar tick after NPC portrait error failed: {cal_exc}"
                         )
 
-            # Every 2.5-3.5 hours — offset from the 2-4h scene loop
-            interval = random.randint(int(2.5 * 3600), int(3.5 * 3600))
+            self._beat("npc_portraits")
+            # Every 6-9 hours — slowed from 2.5-3.5h on 2026-07-12 (images were
+            # posting too fast; A1111 GPU draw matters under peak power pricing).
+            interval = random.randint(6 * 3600, 9 * 3600)
             logger.info(f"🎨 Next NPC portrait in {interval // 3600}h {(interval % 3600) // 60}m")
             await asyncio.sleep(interval)
 
@@ -1102,8 +1257,148 @@ class DiscordClient(discord.Client):
                 await asyncio.sleep(retry_seconds)
                 continue
 
+            self._beat("npc_lifecycle", note="daily lifecycle pass complete")
             interval = next_lifecycle_seconds()
             logger.info(f"🧬 Next NPC lifecycle in {interval // 3600}h {(interval % 3600) // 60}m")
+            await asyncio.sleep(interval)
+
+    async def party_lifecycle_loop(self):
+        """Daily NPC party lifecycle — crews form, splinter, merge, and keep the
+        board's claimant pool alive. Replenishes the LLM-generated crew-name pool
+        first, then runs the gated ambient tick. Notable events post a short
+        Adventurers Guild registry bulletin so the world visibly moves."""
+        discord_channel_id = os.getenv("DISCORD_CHANNEL_ID")
+        await self.wait_until_ready()
+        # Offset from the NPC lifecycle's 45-minute head start so the two ticks
+        # never contend for Ollama back-to-back on boot.
+        await asyncio.sleep(90 * 60)
+
+        logger.info("\U0001f6e1️ Party lifecycle loop started")
+
+        while not self.is_closed():
+            summary = {}
+            try:
+                from src.party_lifecycle import party_lifecycle_tick, replenish_party_name_pool, replenish_free_agents
+                try:
+                    await replenish_party_name_pool(min_free=20)
+                except Exception as pool_err:
+                    logger.warning(f"\U0001f6e1️ Party name pool replenish skipped: {pool_err}")
+                try:
+                    await replenish_free_agents(min_free=6, batch=2)
+                except Exception as agent_err:
+                    logger.warning(f"\U0001f6e1️ Free-agent replenish skipped: {agent_err}")
+                summary = party_lifecycle_tick() or {}
+            except Exception as e:
+                logger.exception(f"\U0001f6e1️ Party lifecycle error: {e}")
+
+            lines = []
+            for nm in summary.get("formed", []):
+                lines.append(f"A new crew, **{nm}**, registered its charter with the Adventurers Guild.")
+            for old, new in summary.get("split", []):
+                lines.append(f"**{old}** split; the splinter crew **{new}** filed its own charter.")
+            for src_p, into_p in summary.get("merged", []):
+                lines.append(f"**{src_p}** folded into **{into_p}** — the registry lists one crew where there were two.")
+            if lines and discord_channel_id:
+                try:
+                    channel = self.get_channel(int(discord_channel_id))
+                    if channel:
+                        bulletin = "\U0001f4dc **GUILD REGISTRY — CREW MOVEMENTS**\n" + "\n".join(lines)
+                        await channel.send(embed=wrap_bulletin(bulletin, "news"),
+                                           view=make_bulletin_view(bulletin, "news", source_attribution="Adventurers Guild Registry"))
+                        from src.news_feed import _write_memory
+                        _write_memory(bulletin)
+                except Exception as post_err:
+                    logger.warning(f"\U0001f6e1️ Could not post crew-movements bulletin: {post_err}")
+            if lines:
+                logger.info("\U0001f6e1️ Party lifecycle: " + "; ".join(lines))
+
+            self._beat("party_lifecycle", note=("; ".join(lines)[:180] if lines else "no crew movements this pass"))
+            # Daily-ish cadence with jitter, same spirit as the NPC lifecycle.
+            interval = random.randint(20 * 3600, 28 * 3600)
+            logger.info(f"\U0001f6e1️ Next party lifecycle in {interval // 3600}h {(interval % 3600) // 60}m")
+            await asyncio.sleep(interval)
+
+    async def social_pulse_loop(self):
+        """The world's private life: people pair off, people grieve, people argue.
+
+        Runs three things in ascending cost order:
+          1. world_integrity  -- pure DB. Catches the world contradicting itself
+             (the Adventurers Guild spent two months led by a corpse because
+             nothing compared faction_reputation.leader against npcs.status).
+          2. social_tick      -- pure DB. Courtships form and deepen.
+          3. daily_voices     -- the only GPU work: an obituary voiced by whoever
+             loved them most, or an interview, forum argument, or union notice.
+
+        Capped per pass so a long outage drains as a stream rather than a storm,
+        and gated on the weekday peak-rate window like every other discretionary
+        GPU loop.
+        """
+        discord_channel_id = os.getenv("DISCORD_CHANNEL_ID")
+        await self.wait_until_ready()
+        # Announce BEFORE the offset sleep: otherwise there is no evidence the loop
+        # is alive for 2.5 hours and loop-health reads "never-ran" the whole time.
+        logger.info("\U0001f56f️ Social pulse loop started (first pass in 150m)")
+        # Sit well clear of the NPC (45m) and party (90m) lifecycle ticks so the
+        # three never contend for Ollama on boot.
+        await asyncio.sleep(150 * 60)
+
+        while not self.is_closed():
+            notes: list[str] = []
+            posted = 0
+            try:
+                # 1. Integrity first -- never build stories on a contradictory world.
+                from src.world_integrity import run_all, repair, summarise
+                findings = run_all()
+                if findings:
+                    fixed = repair(findings)
+                    logger.info(f"\U0001f56f️ {summarise(findings)}"
+                                + (f" | auto-repaired {len(fixed)}" if fixed else ""))
+                    unresolved = [f for f in run_all()]
+                    if unresolved:
+                        logger.warning(f"\U0001f56f️ needs a human: {summarise(unresolved)}")
+
+                # 2. Affections advance. Cheap, no model.
+                from src.npc_bonds import ensure_schema, social_tick
+                ensure_schema()
+                notes = social_tick(max_new=2) or []
+
+                # 3. The world says something out loud.
+                delay = _peak_power_delay_seconds()
+                if delay:
+                    logger.info(f"\U0001f56f️ Peak-rate window -- skipping voiced "
+                                f"bulletins for {delay // 60}m")
+                else:
+                    from src.tower_news_voices import daily_voices
+                    for news_type, text in await daily_voices(max_items=2):
+                        if not (text and discord_channel_id):
+                            continue
+                        try:
+                            channel = self.get_channel(int(discord_channel_id))
+                            if channel:
+                                await channel.send(
+                                    embed=wrap_bulletin(text, "news"),
+                                    view=make_bulletin_view(
+                                        text, "news",
+                                        source_attribution="Tower News Network"),
+                                )
+                                posted += 1
+                        except Exception as post_err:
+                            logger.warning(f"\U0001f56f️ Could not post {news_type}: {post_err}")
+            except Exception as e:
+                logger.exception(f"\U0001f56f️ Social pulse error: {e}")
+                self._beat("social_pulse", ok=False, note=str(e)[:180])
+                await asyncio.sleep(60 * 60)
+                continue
+
+            if notes:
+                logger.info("\U0001f56f️ " + "; ".join(notes))
+
+            summary = "; ".join(notes)[:140] if notes else "no new attachments"
+            self._beat("social_pulse", note=f"{summary} | {posted} bulletin(s)")
+
+            interval = random.randint(20 * 3600, 28 * 3600)
+            logger.info(f"\U0001f56f️ Next social pulse in {interval // 3600}h "
+                        f"{(interval % 3600) // 60}m")
             await asyncio.sleep(interval)
 
     async def log_cleanup_loop(self):
@@ -1171,6 +1466,8 @@ class DiscordClient(discord.Client):
                 except Exception as e:
                     logger.warning(f"🧹 Log cleanup error on {log_path.name}: {e}")
 
+            self._beat("log_cleanup")
+
     async def _self_learning_loop(self):
         """Wrapper to start the self-learning background loop."""
         await self.wait_until_ready()
@@ -1220,8 +1517,10 @@ class DiscordClient(discord.Client):
                         )
                         await channel.send(embed=embed, view=view)
                         logger.info(f"📢 Ad posted: {ad['shop_name']} ({ad['district']})")
+                self._beat("ad_feed")
             except Exception as e:
                 logger.exception(f"📢 Ad loop error: {e}")
+                self._beat("ad_feed", ok=False, note=str(e)[:120])
 
             await asyncio.sleep(30 * 60)  # check every 30 minutes
 
@@ -1337,8 +1636,9 @@ class DiscordClient(discord.Client):
         # Build strict Tower context using RAG over campaign_docs
         system_context = ""
         try:
-            system_context = build_context_from_messages(
-                self.conversation_history
+            # TF-IDF pass + NPU query embedding: off the event loop.
+            system_context = await asyncio.to_thread(
+                build_context_from_messages, list(self.conversation_history)
             )
         except Exception as e:
             logger.exception(f"tower_rag.build_context_from_messages failed: {e}")

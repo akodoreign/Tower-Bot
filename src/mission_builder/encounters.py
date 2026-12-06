@@ -88,7 +88,6 @@ def get_max_pc_level() -> int:
     Query order:
     1. player_characters DB table — profile_json.total_level (most up-to-date)
     2. character_snapshots DB table — snapshot_json.total_level
-    3. character_memory.txt file — legacy fallback
     """
     # ── 1. player_characters DB ──────────────────────────────────────────────
     try:
@@ -183,7 +182,7 @@ def get_cr(tier: str) -> int:
     Calculate CR dynamically from max PC level + tier offset.
     
     CR = max_pc_level + tier_offset, clamped to [max_pc_level + 1, max_pc_level + 5].
-    Falls back to legacy fixed table if character_memory.txt is unreadable.
+    Falls back to legacy fixed table if DB returns no PC levels.
     
     Returns CR clamped to valid range [1, 30].
     """
@@ -191,7 +190,7 @@ def get_cr(tier: str) -> int:
 
     if max_level <= 0:
         cr = LEGACY_TIER_CR.get(tier.lower(), DEFAULT_CR)
-        logger.warning(f"⚠️ CR FALLBACK: No PC levels found in character_memory.txt. Using legacy tier={tier} → CR {cr}")
+        logger.warning(f"⚠️ CR FALLBACK: No PC levels found in DB. Using legacy tier={tier} → CR {cr}")
         return cr
 
     offset = TIER_OFFSET.get(tier.lower(), DEFAULT_OFFSET)

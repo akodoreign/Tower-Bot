@@ -1,4 +1,5 @@
 ﻿import os
+from src.gpu_queue import text_post
 import logging
 import re
 from typing import Dict, List, Optional, Any
@@ -152,10 +153,17 @@ class FreeProvider(BaseProvider):
         if model_name is None:
             model_name = self.default_model_name
 
+        # Fit the context window to the conversation (RAG blocks can be large;
+        # with no num_ctx Ollama silently truncates and the reply degrades).
+        _chars = sum(len(m.get("content", "")) for m in messages)
+        _needed = _chars // 4 + 1024 + 768
+        _num_ctx = next((c for c in (8192, 12288, 16384, 24576, 32768) if c >= _needed), 32768)
+
         payload = {
             "model": model_name,
             "messages": messages,
             "stream": False,
+            "options": {"num_ctx": _num_ctx},
         }
 
         try:
@@ -171,7 +179,7 @@ class FreeProvider(BaseProvider):
                 return f"*Local model busy: {decision.reason}*"
 
             async with httpx.AsyncClient(timeout=120.0) as client:
-                resp = await client.post(
+                resp = await text_post(client,
                     "http://localhost:11434/api/chat",
                     json=payload,
                 )

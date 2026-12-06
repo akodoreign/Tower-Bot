@@ -24,11 +24,11 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -45,7 +45,6 @@ from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_
 OUTPUT_BASE  = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL    = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 # ---------------------------------------------------------------------------
 # Mission type detection
@@ -225,6 +224,64 @@ TRAP_TYPES = [
 
 
 # ---------------------------------------------------------------------------
+# Travel hazards - non-ambush route pressure
+# ---------------------------------------------------------------------------
+
+TRAVEL_HAZARDS = [
+    {
+        "name": "Unstable Walkway",
+        "skill": "Survival or Perception",
+        "fail": "The party loses time, and the target takes stress or minor damage unless protected.",
+        "success": "They find the solid route and keep the target moving.",
+    },
+    {
+        "name": "Crowded Market Surge",
+        "skill": "Animal Handling, Insight, or Perception",
+        "fail": "The route splits the group or exposes the target to watchers for a minute.",
+        "success": "They read the crowd flow and keep the escort screened.",
+    },
+    {
+        "name": "Panicked Mounts or Porters",
+        "skill": "Animal Handling or Persuasion",
+        "fail": "Cargo, mounts, or hired help bolt and create a noisy delay.",
+        "success": "The party steadies the movement and avoids public attention.",
+    },
+    {
+        "name": "Bad Weather Under the Dome",
+        "skill": "Survival or Perception",
+        "fail": "Visibility drops; the next ambush or trap check is made with disadvantage.",
+        "success": "The party predicts the worst pocket of weather and detours early.",
+    },
+    {
+        "name": "Checkpoint Confusion",
+        "skill": "Insight, Perception, or Persuasion",
+        "fail": "A guard delays the handoff long enough for the threat faction to adjust.",
+        "success": "The party spots the real line, right clerk, or safest gate.",
+    },
+    {
+        "name": "Hostile Alley Geography",
+        "skill": "Survival or Perception",
+        "fail": "The route funnels into a bad angle; place the ambush closer than expected.",
+        "success": "They identify the kill box and choose a better crossing.",
+    },
+]
+
+
+def _travel_hazards(strength: Dict[str, Any], pickup: str, delivery: str) -> List[Dict[str, Any]]:
+    dc_base = max(12, min(18, 10 + int(strength.get("avg_level", 5))))
+    count = min(3, max(2, int(strength.get("party_size", 4)) // 2))
+    chosen = random.sample(TRAVEL_HAZARDS, min(count, len(TRAVEL_HAZARDS)))
+    hazards = []
+    for idx, hazard in enumerate(chosen):
+        hazards.append({
+            **hazard,
+            "dc": dc_base + idx,
+            "route": f"{pickup} to {delivery}",
+        })
+    return hazards
+
+
+# ---------------------------------------------------------------------------
 # Outcome states
 # ---------------------------------------------------------------------------
 
@@ -240,6 +297,19 @@ OUTCOME_STATES = {
 # Ollama helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "", tokens: int = 1200) -> str:
     messages = []
     if system:
@@ -249,7 +319,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1200) -> str:
         "model":    OLLAMA_MODEL,
         "messages": messages,
         "stream":   False,
-        "options":  {"temperature": 0.85, "num_predict": tokens},
+        "options":  {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(system + prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -260,7 +330,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1200) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=180.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -350,7 +420,7 @@ Return JSON only:
             "delivery_desc":        f"Deliver to the contact at {delivery_location}.",
             "threat_note":          f"{opposing} are moving on this. Expect an ambush.",
             "special_instructions": target.get("handling", "Keep them safe."),
-            "opening_read_aloud":   f"{pickup_location} looks ordinary enough. The target is not hard to spot — they are the one trying not to look like they are waiting.",
+            "opening_read_aloud":   (lambda: __import__('src.mission_builder.read_aloud_library', fromlist=['scene_read_aloud']).scene_read_aloud("s1", mission_type="escort", contact="the handler", location=pickup_location))(),
         }
     return data
 
@@ -390,148 +460,34 @@ Describe the receiving party's reaction and the handoff. No JSON."""
 # A1111 — two maps, same prompt, different seeds
 # ---------------------------------------------------------------------------
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[ESCORT] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[ESCORT] A1111 unavailable after 10 attempts")
-    return False
-
-
 async def _generate_escort_maps(
     pickup: str,
     delivery: str,
     faction: str,
     out_dir: Path,
 ) -> Tuple[Optional[Path], Optional[Path]]:
-    # Escort is always town/exterior
-    lora_name   = os.getenv("A1111_MAP_LORA_TOWN", "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers    = os.getenv("A1111_MAP_TOWN_TRIGGERS", "detailed, map, village")
-
-    faction_tint = {
-        "Obsidian Lotus":   "shadow district, minimal signage, concealed routes, dark alleys",
-        "Glass Sigil":      "wealth district, elegant facades, clean wide streets",
-        "Patchwork Saints": "community district, mismatched signs, lived-in narrow streets",
-        "Wizards Tower":    "arcane district, glowing markers, restricted zone signage",
-        "Wardens of Ash":   "utilitarian district, grey stone, military checkpoint aesthetic",
-        "Tower Authority":  "official district, enforcement colours, regulation signage",
-        "Argent Blades":    "mercenary quarter, weapons visible, professional storefronts",
-        "Serpent Choir":    "shadowed religious district, cult markings, dim lantern light",
-    }.get(faction, "mixed city district, high fantasy cyberpunk fusion")
-
-    positive = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        "top-down city map, large area overview, escort route",
-        "narrow streets and chokepoints limiting movement, dense urban layout",
-        "buildings packed close, few open spaces, natural channeling terrain",
-        "market lanes, alleyways, bridges, canal paths visible",
-        faction_tint,
-        "high fantasy cyberpunk fusion, wealth-stratified technology",
-    ]))
-    route_name = f"{pickup} to {delivery}"
-    negative = "characters, people, isometric, perspective, watermark, text"
-
     clean_path = out_dir / "escort_map_clean.png"
     dm_path = out_dir / "escort_map_dm.png"
-
-    from src.news_feed import a1111_lock
-    from src.resource_cop import wait_for_a1111_turn
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-
-    seed_clean = random.randint(1, 999999)
-    seed_dm    = random.randint(1, 999999)
-
-    payload = {
-        "prompt": positive, "negative_prompt": negative,
-        "width": 1024, "height": 1024, "steps": 20,
-        "cfg_scale": 1.0, "sampler_name": "Euler",
-        "seed": seed_clean,
-    }
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-
-    # --- Clean map (player-facing) ---
-    max_map_attempts = 10
-    decision = await wait_for_a1111_turn("escort_map", max_wait_seconds=60)
-    if not decision.run_now:
-        logger.info(f"[ESCORT] A1111 deferred by resource cop: {decision.reason}")
-        save_vtt_battlemap(clean_path, None, context={"title": route_name, "location": route_name, "prompt": positive, "kind": "escort street"})
-        save_vtt_battlemap(dm_path, None, context={"title": route_name, "location": route_name, "prompt": positive, "kind": "escort street dm"})
+    route_name = f"{pickup} to {delivery}"
+    from src.battle_map_library import copy_library_map_for_mission
+    picked = copy_library_map_for_mission(
+        {"faction": faction},
+        clean_path,
+        mission_type="escort",
+        location_name=route_name,
+        description=f"{pickup} {delivery}",
+        map_type="street",
+    )
+    if picked:
+        import shutil
+        shutil.copy2(clean_path, dm_path)
+        try:
+            from src.mission_builder.vtt_renderer import write_grid_sidecar
+            write_grid_sidecar(dm_path, {"map_type": "street", "role": "dm_reference", "route": route_name})
+        except Exception as _e:
+            logger.warning(f"[ESCORT] VTT sidecar write failed for DM map: {_e}")
         return clean_path, dm_path
-
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(clean_path, images[0], context={"title": route_name, "location": route_name, "prompt": positive, "kind": "escort street"})
-            logger.info("[ESCORT] Clean map saved")
-            break
-        except Exception as e:
-            logger.warning(f"[ESCORT] Clean map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[ESCORT] Retrying clean map in {wait}s…")
-                await asyncio.sleep(wait)
-    else:
-        logger.error("[ESCORT] Clean map generation failed after 10 attempts — using deterministic fallback")
-        from src.mission_builder.vtt_renderer import save_vtt_battlemap
-        save_vtt_battlemap(clean_path, None, context={"title": route_name, "location": route_name, "prompt": positive, "kind": "escort street"})
-        logger.info(f"[ESCORT] Deterministic VTT map saved: {clean_path.name}")
-
-    await asyncio.sleep(2)
-
-    # --- DM map (ambush point & traps overlay reference) ---
-    payload["seed"] = seed_dm
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(dm_path, images[0], context={"title": route_name, "location": route_name, "prompt": positive, "kind": "escort street dm"})
-            logger.info("[ESCORT] DM map saved")
-            break
-        except Exception as e:
-            logger.warning(f"[ESCORT] DM map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[ESCORT] Retrying DM map in {wait}s…")
-                await asyncio.sleep(wait)
-    else:
-        logger.error("[ESCORT] DM map generation failed after 10 attempts — using deterministic fallback")
-        from src.mission_builder.vtt_renderer import save_vtt_battlemap
-        save_vtt_battlemap(dm_path, None, context={"title": route_name, "location": route_name, "prompt": positive, "kind": "escort street dm"})
-        logger.info(f"[ESCORT] Deterministic VTT DM map saved: {dm_path.name}")
-
-    return clean_path, dm_path
-
-
-# ---------------------------------------------------------------------------
-# HTML helpers
-# ---------------------------------------------------------------------------
+    return None, None
 
 def _e(s: Any) -> str:
     import html
@@ -554,7 +510,43 @@ def _target_card(target: Dict, personality: str, fc: str) -> str:
     )
 
 
-def _dm_overlay(traps: List[Dict], ambush_goal: str, opposing: str) -> str:
+def _fetch_ambushers(avg_level: int = 5) -> List[Dict]:
+    """Pull 3-4 DB ambusher monsters once so HTML and Mimir show the same roster."""
+    try:
+        from src.mission_builder.monster_roster import faction_role_monsters
+        return faction_role_monsters(
+            ["scout", "assassin", "lieutenant", "archer", "enforcer"],
+            count=4,
+            cr_max=max(3, avg_level + 3),
+        ) or []
+    except Exception:
+        return []
+
+
+def _ambusher_roster_html(opposing: str, avg_level: int = 5, ambushers: Optional[List[Dict]] = None) -> str:
+    """Render 3-4 ambusher stat blocks (prefetched roster preferred)."""
+    try:
+        from src.mission_builder.monster_roster import monster_summary
+        monsters = ambushers if ambushers is not None else _fetch_ambushers(avg_level)
+        if monsters:
+            rows = "".join(
+                f'<tr><td style="padding:5px 8px;font-weight:bold;">{_e(m.get("name"))}</td>'
+                f'<td style="padding:5px 8px;font-size:12px;">{_e(monster_summary(m))}</td></tr>'
+                for m in monsters
+            )
+            return (
+                f'<table style="width:100%;border-collapse:collapse;margin-top:8px;font-size:12px;">'
+                f'<thead><tr style="background:#e8d0c0;">'
+                f'<th style="padding:5px 8px;text-align:left;">Ambusher</th>'
+                f'<th style="padding:5px 8px;text-align:left;">Stats</th>'
+                f'</tr></thead><tbody>{rows}</tbody></table>'
+            )
+    except Exception:
+        pass
+    return f'<p style="font-size:13px;color:#555;">{_e(opposing)} — use faction-appropriate ambushers (scouts, enforcers, lieutenant)</p>'
+
+
+def _dm_overlay(traps: List[Dict], ambush_goal: str, opposing: str, avg_level: int = 5, ambushers: Optional[List[Dict]] = None) -> str:
     trap_rows = "".join(
         f'<tr style="background:{"#fff5f5" if i%2==0 else "white"};">'
         f'<td style="padding:6px 10px;font-weight:bold;">{_e(t["name"])}</td>'
@@ -568,14 +560,38 @@ def _dm_overlay(traps: List[Dict], ambush_goal: str, opposing: str) -> str:
         f'<div style="font-size:13px;margin-bottom:10px;">'
         f'<strong>Ambusher:</strong> {_e(opposing)} &nbsp;|&nbsp; '
         f'<strong>Goal:</strong> {_e(ambush_goal.upper())} the target &nbsp;|&nbsp; '
-        f'<strong>Ambush point:</strong> randomised — marked on DM map'
+        f'<strong>Ambush point:</strong> DM chooses a choke point or blind corner on the route map'
         f'</div>'
+        f'<h4 style="margin:10px 0 4px;color:#c85320;">Ambusher Roster</h4>'
+        f'{_ambusher_roster_html(opposing, avg_level, ambushers)}'
+        f'<h4 style="margin:10px 0 4px;">Traps Available</h4>'
         f'<table style="width:100%;border-collapse:collapse;">'
         f'<thead><tr style="background:#e8d0c0;">'
         f'<th style="padding:6px 10px;text-align:left;">Trap</th>'
         f'<th style="padding:6px 10px;text-align:left;">Effect</th>'
         f'</tr></thead><tbody>{trap_rows}</tbody></table>'
         f'</div>'
+    )
+
+
+def _travel_hazards_html(hazards: List[Dict[str, Any]]) -> str:
+    rows = "".join(
+        f'<tr style="background:{"#eef6ff" if i%2==0 else "white"};">'
+        f'<td style="padding:6px 10px;font-weight:bold;">{_e(h.get("name"))}</td>'
+        f'<td style="padding:6px 10px;">{_e(h.get("skill"))} DC {int(h.get("dc", 13))}</td>'
+        f'<td style="padding:6px 10px;font-size:13px;">{_e(h.get("success"))}</td>'
+        f'<td style="padding:6px 10px;font-size:13px;">{_e(h.get("fail"))}</td>'
+        f'</tr>'
+        for i, h in enumerate(hazards)
+    )
+    return (
+        f'<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        f'<thead><tr style="background:#d8e8f8;">'
+        f'<th style="padding:6px 10px;text-align:left;">Hazard</th>'
+        f'<th style="padding:6px 10px;text-align:left;">Check</th>'
+        f'<th style="padding:6px 10px;text-align:left;">Success</th>'
+        f'<th style="padding:6px 10px;text-align:left;">Failure</th>'
+        f'</tr></thead><tbody>{rows}</tbody></table>'
     )
 
 
@@ -611,10 +627,12 @@ def render_escort_module(
     delivery_location: str,
     delivery_scene: str,
     ambush_goal: str,
+    travel_hazards: List[Dict[str, Any]],
     strength: Dict[str, Any],
     clean_map: Optional[Path],
     dm_map: Optional[Path],
     out_dir: Path,
+    ambushers: Optional[List[Dict]] = None,
 ) -> str:
     title    = mission.get("title", "Escort Contract")
     faction  = mission.get("faction", "Independent")
@@ -670,10 +688,14 @@ def render_escort_module(
   <div style="font-size:13px;margin-top:2px;"><strong>Fail:</strong> {_e(vet["fail_result"])}</div>
 </div>
 
+<h2>Route Hazards</h2>
+<div style="font-size:13px;margin-bottom:8px;">Run these before or between ambush beats. They are real travel checks, not combat in disguise: Survival for route choice, Animal Handling for mounts/porters/crowd movement, and Perception for tails, bad crossings, or weather tells.</div>
+{_travel_hazards_html(travel_hazards)}
+
 <h2>Maps</h2>
 {clean_map_html}
 {dm_map_html}
-{_dm_overlay(traps, ambush_goal, opposing)}
+{_dm_overlay(traps, ambush_goal, opposing, avg_level=int(strength.get("avg_level", 5)), ambushers=ambushers)}
 
 <h2>Delivery</h2>
 <div style="font-style:italic;padding:12px 16px;background:#fafafa;border-radius:6px;margin:12px 0;">{_e(delivery_scene)}</div>
@@ -697,6 +719,8 @@ def render_escort_module(
   <textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Session notes..."></textarea>
 </div>
 """
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, faction)
 
 
@@ -706,9 +730,15 @@ def render_escort_session(
     vet: Dict,
     briefing: Dict,
     personality: str,
+    travel_hazards: List[Dict[str, Any]],
     clean_map: Optional[Path],
     delivery_scene: str,
     out_dir: Path,
+    traps: Optional[List[Dict]] = None,
+    pickup_location: str = "",
+    delivery_location: str = "",
+    ambush_goal: str = "",
+    ambushers: Optional[List[Dict]] = None,
 ) -> str:
     title  = mission.get("title", "Escort Contract")
     faction= mission.get("faction", "Independent")
@@ -750,6 +780,51 @@ def render_escort_session(
         + f'<strong>Vetting:</strong> {_e(vet["check"])}</div>',
         fc,
     )
+
+    # Route progress: pickup -> one leg per hazard (skill + DC inline) -> delivery
+    _legs = f'<p><input type="checkbox"> <strong>1.</strong> Pickup at {_e(pickup_location or briefing.get("pickup_desc", "the pickup point"))}</p>'
+    for _i, _h in enumerate(travel_hazards, 2):
+        _legs += (
+            f'<p><input type="checkbox"> <strong>{_i}.</strong> Leg {_i - 1} — '
+            f'{_e(_h.get("name"))} <span style="color:#7b1e1e;font-weight:bold;">'
+            f'({_e(_h.get("skill"))} DC {int(_h.get("dc", 13))})</span></p>'
+        )
+    _legs += (
+        f'<p><input type="checkbox"> <strong>{len(travel_hazards) + 2}.</strong> '
+        f'Delivery at {_e(delivery_location or briefing.get("delivery_desc", "the drop-off"))}</p>'
+    )
+    cards += _card("Route Progress", _legs, "#8a5a1f")
+
+    cards += _card(
+        "Route Hazards",
+        _travel_hazards_html(travel_hazards),
+        "#3a6898",
+    )
+
+    # Ambush response: opposing force, live roster with stats, trap checklist
+    _opposing = mission.get("opposing_faction") or "Unknown Threat"
+    _amb_html = (
+        f'<p><strong>Ambusher:</strong> {_e(_opposing)}'
+        + (f' &nbsp;|&nbsp; <strong>Goal:</strong> {_e(ambush_goal.upper())} the target' if ambush_goal else "")
+        + '</p><p><input type="checkbox"> Ambush sprung &nbsp; <input type="checkbox"> Reinforcements called &nbsp; <input type="checkbox"> Ambush defeated / evaded</p>'
+    )
+    if ambushers:
+        try:
+            from src.mission_builder.monster_roster import monster_summary as _msum
+            _amb_html += "".join(
+                f'<p style="font-size:13px;margin:4px 0;"><input type="checkbox"> '
+                f'<strong>{_e(m.get("name"))}</strong> — {_e(_msum(m))}</p>'
+                for m in ambushers
+            )
+        except Exception:
+            pass
+    if traps:
+        _amb_html += '<h3 style="margin:10px 0 4px;">Traps On The Route</h3>' + "".join(
+            f'<p style="font-size:13px;margin:4px 0;"><input type="checkbox"> '
+            f'<strong>{_e(t.get("name"))}</strong> — {_e(t.get("effect"))}</p>'
+            for t in traps
+        )
+    cards += _card("Ambush Response", _amb_html, "#7b1e1e")
 
     cards += _card(
         "Delivery",
@@ -882,8 +957,9 @@ async def build_escort_module(mission: dict, out_dir: Optional[Path] = None) -> 
         _body_locations[1] if len(_body_locations) > 1
         else random.choice(delivery_options)
     )
+    travel_hazards = _travel_hazards(strength, pickup_location, delivery_location)
 
-    logger.info(f"[ESCORT] Target={target['label']} | ambush_goal={ambush_goal} | traps={len(traps)}")
+    logger.info(f"[ESCORT] Target={target['label']} | ambush_goal={ambush_goal} | traps={len(traps)} | hazards={len(travel_hazards)}")
 
     briefing_task    = asyncio.create_task(_generate_briefing(mission, target, vet, ambush_goal, pickup_location, delivery_location))
     personality_task = asyncio.create_task(_generate_target_personality(target, faction))
@@ -893,26 +969,35 @@ async def build_escort_module(mission: dict, out_dir: Optional[Path] = None) -> 
 
     clean_map = dm_map = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            clean_map, dm_map = await _generate_escort_maps(pickup_location, delivery_location, faction, out_dir)
-        else:
-            logger.warning("[ESCORT] A1111 not available — skipping maps")
+        clean_map, dm_map = await _generate_escort_maps(pickup_location, delivery_location, faction, out_dir)
 
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="escort")
     if _mimir_id and clean_map:
         await _mu(_mimir_id, clean_map, "Escort Route Map")
+    # One DB ambusher roster feeds both the module HTML and Mimir/DDB stat blocks.
+    _ambushers = _fetch_ambushers(int(strength.get("avg_level", 5)))
+    _enemies = []
+    if _ambushers:
+        from src.mission_builder.monster_roster import mission_enemy_entry as _mee
+        _opposing = mission.get("opposing_faction") or "Unknown Threat"
+        _enemies = [_mee(m, count=1, notes=f"{_opposing} ambusher after {target['label']}") for m in _ambushers]
+    _enriched = await _me(_mimir_id or "", _enemies) if _enemies else []
     module_html = render_escort_module(
         mission, target, vet, briefing, personality, traps,
         pickup_location, delivery_location, delivery_scene,
-        ambush_goal, strength, clean_map, dm_map, out_dir,
+        ambush_goal, travel_hazards, strength, clean_map, dm_map, out_dir,
+        ambushers=_ambushers,
     )
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms(_enriched, _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_escort_session(
         mission, target, vet, briefing, personality,
-        clean_map, delivery_scene, out_dir,
+        travel_hazards, clean_map, delivery_scene, out_dir,
+        traps=traps, pickup_location=pickup_location, delivery_location=delivery_location,
+        ambush_goal=ambush_goal, ambushers=_ambushers,
     )
     (out_dir / "session.html").write_text(session_html, encoding="utf-8")
 
@@ -928,6 +1013,12 @@ async def build_escort_module(mission: dict, out_dir: Optional[Path] = None) -> 
         f"- Ambush goal: {ambush_goal}\n"
         f"- Trap count: {len(traps)}\n"
         f"- The DM reference map is the only place traps and ambush points should be visible.\n\n"
+        f"### Travel Hazards\n"
+        + "\n".join(
+            f"- {h['name']}: {h['skill']} DC {h['dc']}; success: {h['success']}; fail: {h['fail']}"
+            for h in travel_hazards
+        )
+        + "\n\n"
         f"### Delivery\n{delivery_scene}\n\n"
         f"### Live Scaling\n{_party_scaling_note(strength)}"
     )
@@ -942,6 +1033,8 @@ async def build_escort_module(mission: dict, out_dir: Optional[Path] = None) -> 
         f"- {personality}\n"
         f"- Special instructions: {briefing.get('special_instructions', target.get('handling', 'Keep them safe.'))}\n\n"
         f"### Vetting\n{vet['style']} Check: {vet['check']}."
+        f"\n\n### Route Hazards\n"
+        + "\n".join(f"- {h['name']}: {h['skill']} DC {h['dc']}" for h in travel_hazards)
     )
     chart_md = (
         f"## Escort Chart Pack\n"
@@ -951,6 +1044,8 @@ async def build_escort_module(mission: dict, out_dir: Optional[Path] = None) -> 
         f"- Fail: {vet['fail_result']}\n\n"
         f"### Traps\n"
         + "\n".join(f"| {t['name']} | {t['effect']} |" for t in traps)
+        + "\n\n### Travel Hazards\n"
+        + "\n".join(f"| {h['name']} | {h['skill']} DC {h['dc']} | {h['success']} | {h['fail']} |" for h in travel_hazards)
         + "\n\n### Outcomes\n"
         + "\n".join(f"| {v['label']} | Pay {int(v['pay_mult'] * 100)}% | Rep {v['rep']:+d} | Debt {'Yes' if v['debt'] else 'No'} |" for v in OUTCOME_STATES.values())
     )
@@ -985,8 +1080,8 @@ async def build_escort_module(mission: dict, out_dir: Optional[Path] = None) -> 
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="ESCORT")
     except Exception as _e:
         logger.warning(f"[ESCORT] Could not write module_slug: {_e}")
 

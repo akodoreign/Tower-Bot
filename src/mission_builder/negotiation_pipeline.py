@@ -1,4 +1,4 @@
-﻿"""
+"""
 negotiation_pipeline.py - standalone pipeline for Negotiation / Mediation missions.
 
 Negotiation is not about pushing the table to "your side." The objective is to
@@ -11,6 +11,7 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import asyncio
 import json
@@ -36,6 +37,7 @@ _NEGOTIATION_KEYWORDS = {
     "negotiation", "negotiate", "mediation", "mediate", "diplomacy",
     "diplomatic", "ceasefire", "agreement", "accord", "treaty",
     "broker", "arbitration", "apology", "hearing", "summit",
+    "political intrigue", "political deal", "faction politics", "inter-faction",
 }
 
 
@@ -313,22 +315,32 @@ def _extract_canon_terms(mission: dict) -> tuple[list[str], list[str]]:
 GENERIC_NEGOTIATION_MARKERS = [
     "wants a fair deal",
     "seeks reasonable terms",
-    "mutual benefit",
-    "both sides agree",
     "come to an understanding",
     "general settlement",
-    "compromise is possible",
 ]
 
 
-def _is_generic_negotiation_plan(plan: Optional[Dict[str, Any]]) -> bool:
+def _is_generic_negotiation_plan(
+    plan: Optional[Dict[str, Any]],
+    canon_names: Optional[List[str]] = None,
+) -> bool:
     if not isinstance(plan, dict):
         return True
+
     check_text = " ".join(
         str(v) for k in ("what_happened", "current_state", "side_a_wants", "side_b_wants") for v in [plan.get(k, "")]
     ).lower()
     hits = sum(1 for m in GENERIC_NEGOTIATION_MARKERS if m in check_text)
-    return hits >= 2
+
+    # Positive check: plan contains mission-specific named entities → not generic
+    if canon_names:
+        plan_blob = json.dumps(plan, ensure_ascii=False).lower()
+        name_hits = sum(1 for name in canon_names if len(name) > 3 and name.lower() in plan_blob)
+        if name_hits >= 2:
+            return False
+
+    has_specifics = any(len(str(plan.get(k, ""))) > 40 for k in ("side_a_wants", "side_b_wants", "what_happened"))
+    return hits >= 3 or (hits >= 2 and not has_specifics)
 
 
 def _pick_situation(mission: dict) -> Dict[str, str]:
@@ -376,12 +388,25 @@ def _canon_seed(roles: Dict[str, str]) -> Dict[str, Any]:
     return {"npcs": npcs, "outcomes": outcomes, "news": news}
 
 
-async def _ollama(prompt: str, tokens: int = 2500) -> str:
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
+async def _ollama(prompt: str, tokens: int = 4000) -> str:
     payload = {
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
-        "options": {"temperature": 0.82, "num_predict": tokens},
+        "options": {"temperature": 0.82, "num_predict": tokens, "think": True, "num_ctx": _fit_ctx(prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -392,9 +417,11 @@ async def _ollama(prompt: str, tokens: int = 2500) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=240.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
-            return r.json()["message"]["content"].strip()
+            text = r.json()["message"]["content"].strip()
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+            return text
     except Exception as e:
         logger.warning(f"[NEGOTIATION] Ollama unavailable: {e}")
         return ""
@@ -472,9 +499,15 @@ Generate:
 
 Keep player-facing material surface-level. Dialogue can include secrets because it is for DM side.
 Return JSON object only."""
-    raw = await _ollama(prompt)
-    data = _parse_json(raw)
-    if _is_generic_negotiation_plan(data):
+    data = None
+    for attempt in range(3):
+        raw = await _ollama(prompt)
+        data = _parse_json(raw)
+        if data:
+            break
+        logger.warning(f"[NEGOTIATION] LLM returned no usable plan (attempt {attempt + 1}/3)")
+        await asyncio.sleep(2)
+    if _is_generic_negotiation_plan(data, canon_names=canon_names):
         logger.info("[NEGOTIATION] Plan too generic — using fallback")
         return _normalize_plan(None, mission, roles, situation, marker, dcs)
     return _normalize_plan(data, mission, roles, situation, marker, dcs)
@@ -576,6 +609,15 @@ def _normalize_plan(
         if not isinstance(value, list) or not value or not all(isinstance(item, dict) for item in value):
             plan[key] = fallback[key]
 
+    # Strip literal "None" / "null" strings from scalar fields — LLM sometimes echoes these
+    _NONE_STRINGS = {"none", "null", "n/a", ""}
+    for key in ("side_a_delegate", "side_b_delegate", "what_happened", "current_state",
+                "marker_start_reason", "scene_anchor", "apology_mode", "debrief",
+                "success_terms", "rough_terms_a", "rough_terms_b", "failure_spawn"):
+        val = plan.get(key)
+        if isinstance(val, str) and val.strip().lower() in _NONE_STRINGS:
+            plan[key] = fallback.get(key, "")
+
     return plan
 
 
@@ -631,14 +673,17 @@ def _marker_html(marker: int) -> str:
 def _research_table(research: List[Dict[str, Any]]) -> str:
     rows = ""
     for r in research:
+        setup = r.get("setup") or f"Work the {r.get('lane', 'lane')} at {r.get('place', 'the location')} with {r.get('check', 'the relevant skill')} to dig up leverage before the table."
         rows += (
             "<tr>"
             f"<td>{_e(r.get('lane'))}</td><td>{_e(r.get('place'))}</td><td>{_e(r.get('check'))} DC {_e(r.get('dc'))}</td>"
+            f"<td>{_e(setup)}</td>"
             f"<td>{_e(r.get('result'))}</td><td>{_e(r.get('marker_effect'))}</td><td>{_e(r.get('risk'))}</td>"
             "</tr>"
         )
     return (
-        "<table><tr><th>Lane</th><th>Where</th><th>Check</th><th>Find</th><th>Marker</th><th>Risk</th></tr>"
+        "<table><tr><th>Lane</th><th>Where</th><th>Check</th><th>Setup</th>"
+        "<th>On Success (Find)</th><th>Marker</th><th>On Failure (Risk)</th></tr>"
         + rows + "</table>"
     )
 
@@ -679,7 +724,9 @@ def render_negotiation_module(mission: dict, roles: Dict[str, str], situation: D
         ("Failure spawns", plan.get("failure_spawn", situation["failure"])),
         ("Debrief", plan.get("debrief", "")),
     ]), "#2a6a2a")
-    return _page(title, body, roles["sponsor"])
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
+    return _page(title, body, roles["sponsor"], mission_id=mission.get("id"))
 
 
 def render_negotiation_session(mission: dict, roles: Dict[str, str], plan: Dict[str, Any], marker: int, dcs: Dict[str, int]) -> str:
@@ -691,13 +738,47 @@ def render_negotiation_session(mission: dict, roles: Dict[str, str], plan: Dict[
         ("Side B", roles["side_b"]),
         ("Marker start", marker),
         ("Current marker", "<input type='number' min='-10' max='10' style='width:60px;'>"),
-        ("Target", "0"),
+        ("Target", "0 = agreement"),
     ]), fc)
     body += _card("Concessions", "<h3>Side A Wants</h3>" + _ul(plan.get("side_a_wants", [])) + "<h3>Side B Wants</h3>" + _ul(plan.get("side_b_wants", [])), "#3a6898")
-    body += _card("Research / Favor Tracker", "<textarea rows='6' style='width:100%;font-family:inherit;' placeholder='Research used, favors called, marker shifts...'></textarea>", "#2a6a2a")
+
+    # Research lane checklist — one checkbox per lane
+    research = plan.get("research", [])
+    if research:
+        lane_checks = "".join(
+            f'<label style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px solid #eee;">'
+            f'<input type="checkbox" style="margin-top:3px;flex-shrink:0;">'
+            f'<span><strong>{_e(r.get("lane","Lane"))}</strong> — {_e(r.get("check","Check"))} DC {_e(r.get("dc","?"))} '
+            f'<em style="color:#555;">({_e(r.get("place",""))})</em>'
+            f'<br><span style="font-size:12px;color:#2a6a2a;">Find: {_e(r.get("result",""))}</span>'
+            f'<span style="font-size:12px;color:#7b1e1e;margin-left:12px;">Marker: {_e(r.get("marker_effect",""))}</span>'
+            f'</span></label>'
+            for r in research
+        )
+        body += _card("Research Lanes", lane_checks, "#2a6a2a")
+    else:
+        body += _card("Research / Favor Tracker", "<textarea rows='5' style='width:100%;font-family:inherit;'></textarea>", "#2a6a2a")
+
+    # Escalation checklist
+    escalations = plan.get("escalations", [])
+    if escalations:
+        esc_checks = "".join(
+            f'<label style="display:flex;align-items:center;gap:8px;padding:4px 0;">'
+            f'<input type="checkbox"> <span>{_e(e)}</span></label>'
+            for e in escalations
+        )
+        body += _card("Escalation Triggers", esc_checks, "#7b1e1e")
+
     body += _card("Skill DCs", _table([("Easy", dcs["easy"]), ("Standard", dcs["standard"]), ("Hard", dcs["hard"]), ("Severe", dcs["severe"])]), "#8a5a1f")
-    body += _card("Result", "<p><strong>Final marker:</strong> <input type='number' min='-10' max='10' style='width:60px;'></p><p><strong>Agreement signed:</strong> <input type='checkbox'></p><p><strong>Follow-up spawned:</strong> <input type='text'></p><textarea rows='4' style='width:100%;font-family:inherit;' placeholder='Debrief notes...'></textarea>", "#7b1e1e")
-    return _page(title, body, roles["sponsor"])
+    body += _card("Result", (
+        "<p><strong>Final marker:</strong> <input type='number' min='-10' max='10' style='width:60px;'></p>"
+        "<p><label style='display:flex;align-items:center;gap:8px;'><input type='checkbox'> Agreement signed</label></p>"
+        "<p><label style='display:flex;align-items:center;gap:8px;'><input type='checkbox'> Failure spawned follow-up</label></p>"
+        "<p><label style='display:flex;align-items:center;gap:8px;'><input type='checkbox'> Escalation triggered</label></p>"
+        "<p><strong>Follow-up type:</strong> <input type='text' style='width:200px;'></p>"
+        "<textarea rows='4' style='width:100%;font-family:inherit;margin-top:8px;'>Debrief notes...</textarea>"
+    ), "#7b1e1e")
+    return _page(title, body, roles["sponsor"], mission_id=mission.get("id"))
 
 
 def _dm_guide_md(title: str, roles: Dict[str, str], situation: Dict[str, str], plan: Dict[str, Any], marker: int, dcs: Dict[str, int], strength: Dict[str, Any]) -> str:
@@ -742,7 +823,7 @@ def _chart_pack_md(plan: Dict[str, Any], dcs: Dict[str, int], marker: int) -> st
         + "\n\n### Research Lanes\n| Lane | Check | What It Finds |\n|---|---|---|\n"
         + "\n".join(f"| {lane} | {skill} | {detail} |" for lane, skill, detail in RESEARCH_LANES)
         + "\n\n### Generated Research\n| Lane | Result | Marker | Risk |\n|---|---|---|---|\n"
-        + "\n".join(f"| {r.get('lane')} | {r.get('result')} | {r.get('marker_effect')} | {r.get('risk')} |" for r in plan.get("research", []))
+        + "\n".join(f"| {r.get('lane') or '—'} | {r.get('result') or '—'} | {r.get('marker_effect') or '—'} | {r.get('risk') or '—'} |" for r in plan.get("research", []))
         + "\n\n### Outside Favor Costs\n" + "\n".join(f"- {c}" for c in FAVOR_COSTS)
     )
 
@@ -767,10 +848,11 @@ async def build_negotiation_module(mission: dict, out_dir: Optional[Path] = None
 
     plan = await _generate_plan(mission, roles, situation, location, marker, dcs, strength, seeds)
 
-    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="negotiation")
     module_html = render_negotiation_module(mission, roles, situation, location, plan, marker, dcs, strength)
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
     session_html = render_negotiation_session(mission, roles, plan, marker, dcs)
     (out_dir / "session.html").write_text(session_html, encoding="utf-8")
@@ -788,7 +870,27 @@ async def build_negotiation_module(mission: dict, out_dir: Optional[Path] = None
             {"title": f"{title} — DM Notes",              "type": "dm_notes",    "content": _neg_dm},
             {"title": f"{title} — Leverage & Concessions","type": "custom",      "content": _neg_chart},
         ])
-    box_components = component_links(has_maps=False)
+    # Pull a venue/meeting-room map from the library
+    _neg_maps: list = []
+    try:
+        from src.battle_map_library import copy_library_map_for_mission
+        from src.mission_builder.html_renderer import render_maps_page
+        _neg_lib = copy_library_map_for_mission(
+            mission, out_dir / "maps" / "venue.png",
+            mission_type="negotiation", map_type="interior",
+            district=location.get("district", "") if isinstance(location, dict) else "",
+        )
+        if _neg_lib:
+            _neg_maps = [_neg_lib]
+            (out_dir / "maps.html").write_text(
+                render_maps_page(title, roles["sponsor"], _neg_maps, "{}"), encoding="utf-8"
+            )
+    except Exception as _neg_me:
+        logger.warning(f"[NEGOTIATION] Library map failed: {_neg_me}")
+
+    box_components = component_links(has_maps=bool(_neg_maps))
+    if _neg_maps:
+        box_components.append(("maps", "maps.html"))
 
     try:
         from src.mission_builder.html_renderer import render_index
@@ -810,8 +912,8 @@ async def build_negotiation_module(mission: dict, out_dir: Optional[Path] = None
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="NEGOTIATION")
     except Exception as e:
         logger.warning(f"[NEGOTIATION] Could not write module_slug: {e}")
 

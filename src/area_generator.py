@@ -106,20 +106,19 @@ def _gather_district_context(district: str) -> dict:
 
     # NPCs whose location text mentions this district
     npc_rows = raw_query(
-        "SELECT name, npc_faction, data_json FROM npcs"
+        "SELECT name, faction, role, location, motivation FROM npcs"
         " WHERE status IN ('alive','injured','undead','doppelganger')"
-        " AND data_json->'$.location' LIKE %s",
+        " AND location LIKE %s",
         (f"%{district}%",),
     ) or []
     ctx["npcs"] = []
     for nr in npc_rows:
-        dj = json.loads(nr["data_json"]) if nr.get("data_json") else {}
         ctx["npcs"].append({
-            "name": nr["name"],
-            "faction": nr.get("npc_faction") or dj.get("faction", ""),
-            "role": dj.get("role", ""),
-            "motivation": dj.get("motivation", "")[:120],
-            "location_note": (dj.get("location", ""))[:150],
+            "name":          nr["name"],
+            "faction":       nr.get("faction") or "",
+            "role":          nr.get("role") or "",
+            "motivation":    (nr.get("motivation") or "")[:120],
+            "location_note": (nr.get("location") or "")[:150],
         })
 
     # Recent news mentioning this district
@@ -388,7 +387,7 @@ async def generate_area_profile(district: str, force: bool = False) -> Optional[
 
                 decision = await wait_for_a1111_turn("area_profile_map", max_wait_seconds=60)
                 if not decision.run_now:
-                    logger.info(f"[AreaGen] A1111 busy; deferring overview map for {district}: {decision.reason}")
+                    logger.info(f"[AreaGen] image GPU busy; deferring overview map for {district}: {decision.reason}")
                     img_bytes = None
                 else:
                     async with a1111_lock:

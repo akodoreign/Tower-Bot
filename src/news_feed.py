@@ -3,9 +3,9 @@ news_feed.py — Tower of Last Chance AI-generated hourly bulletin.
 
 Uses qwen3 locally via Ollama — OpenClaw/Pi compatible, fully local, no cloud tokens.
 
-Every bulletin is saved to campaign_docs/news_memory.txt so the world
-builds continuity over time — stories escalate, rumours contradict,
-NPCs react to past events.
+Every bulletin is saved to the `news_memory` MySQL table (DB is authoritative).
+Bulletin entries go into `news_entries`. World memory builds continuity over time —
+stories escalate, rumours contradict, NPCs react to past events.
 """
 
 from __future__ import annotations
@@ -24,59 +24,43 @@ from src.text_mojibake import repair_mojibake
 
 logger = logging.getLogger(__name__)
 
-# Global lock — A1111 can only handle one generation at a time
-# Uses a wrapper so the lock auto-releases if A1111 hangs for more than 10 minutes
-_a1111_lock = asyncio.Lock()
-_A1111_LOCK_TIMEOUT = 600  # 10 minutes
+# Image jobs hold an "image" turn on the shared GPU queue (src/gpu_queue.py) for
+# the whole model-pick + generate sequence. The name a1111_lock is kept because
+# a dozen modules import it; it no longer has anything to do with A1111.
+from src import gpu_queue as _gpu_queue
 
 
-class _TimedA1111Lock:
-    """Context manager that acquires _a1111_lock with a timeout.
-    If A1111 hangs and never releases, the lock auto-expires after _A1111_LOCK_TIMEOUT seconds."""
+class _ImageTurn:
+    """`async with a1111_lock:` holds an image turn on the GPU queue.
+
+    One shared instance is used by many tasks at once, so the per-entry
+    context managers are kept per task (as a stack, for nested use).
+    """
 
     def __init__(self):
-        self._acquired = False
-        self._lock_ref: asyncio.Lock = None  # exact lock object we acquired
+        self._cms: dict = {}
 
     async def __aenter__(self):
-        global _a1111_lock
-        import logging
-        logger = logging.getLogger(__name__)
-        self._lock_ref = _a1111_lock
-        try:
-            await asyncio.wait_for(self._lock_ref.acquire(), timeout=_A1111_LOCK_TIMEOUT)
-            self._acquired = True
-            logger.info("🖼️ A1111 lock acquired")
-        except asyncio.TimeoutError:
-            logger.error(
-                f"🖼️ A1111 lock timeout after {_A1111_LOCK_TIMEOUT}s — creating new lock and declaring old one dead"
-            )
-            # Replace the dead lock; update our reference so __aexit__ releases the right one
-            _a1111_lock = asyncio.Lock()
-            self._lock_ref = _a1111_lock
-            try:
-                await asyncio.wait_for(self._lock_ref.acquire(), timeout=10.0)
-                self._acquired = True
-                logger.warning("🖼️ Acquired fresh A1111 lock after timeout")
-            except Exception as e:
-                logger.error(f"🖼️ Could not acquire fresh A1111 lock: {e} — proceeding anyway (image will fail)")
-                self._acquired = False
+        cm = _gpu_queue.turn("image", "image_job")
+        await cm.__aenter__()
+        self._cms.setdefault(asyncio.current_task(), []).append(cm)
         return self
 
-    async def __aexit__(self, *args):
-        import logging
-        if self._acquired and self._lock_ref is not None:
-            try:
-                self._lock_ref.release()  # release the exact lock we acquired, not the current module-level one
-            except RuntimeError as e:
-                logging.getLogger(__name__).warning(f"🖼️ A1111 lock release error: {e}")
+    async def __aexit__(self, *exc):
+        task = asyncio.current_task()
+        stack = self._cms.get(task) or []
+        cm = stack.pop()
+        if not stack:
+            self._cms.pop(task, None)
+        return await cm.__aexit__(*exc)
 
     def locked(self) -> bool:
-        """Return True if A1111 is currently busy generating an image."""
-        return _a1111_lock.locked()
+        """True while any GPU job (image or text) is running."""
+        return _gpu_queue.locked()
 
 
-a1111_lock = _TimedA1111Lock()  # use this everywhere instead of _a1111_lock directly
+a1111_lock = _ImageTurn()
+_a1111_lock = a1111_lock  # old alias; only .locked() is used on it
 
 from src.tower_economy import (
     tick_towerbay, format_towerbay_bulletin,
@@ -90,7 +74,8 @@ from src.missing_persons import should_post_missing, generate_missing_bulletin, 
 from src.bulletin_cleaner import clean_bulletin, validate_bulletin, strip_llm_reasoning, filter_ec_references, repair_incomplete_bulletin
 from src.db_api import (
     raw_query, raw_execute, db, get_rift_state, update_rift_state,
-    get_story_context, format_story_context_for_prompt
+    get_story_context, format_story_context_for_prompt,
+    get_global_state, set_global_state, add_tension, get_npc_history_count, has_revealed_secrets,
 )
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "campaign_docs"
@@ -104,6 +89,31 @@ MEMORY_CONTEXT_ENTRIES = 5  # qwen3-8b-slim has 8k context — keep it lean
 
 RECENT_NPC_COOLDOWN = 6  # NPCs featured in last N bulletins are deprioritized
 RECENT_TYPE_COOLDOWN = 4  # Don't repeat same bulletin type category for N cycles
+
+PUBLIC_HEALTH_ARC_STATE_KEY = "public_health_arcs"
+PUBLIC_HEALTH_ARC_DAYS_MIN = 21
+PUBLIC_HEALTH_ARC_DAYS_MAX = 35
+
+_PUBLIC_HEALTH_KEYWORDS = (
+    "flu", "outbreak", "virus", "viral", "plague", "fever", "contagion",
+    "infection", "infected", "sickness", "illness", "quarantine",
+    "epidemic", "clinic", "healer", "healers", "resistant virus",
+    "magic-resistant", "magic resistant", "spell-resistant", "ward-resistant",
+)
+
+_PUBLIC_HEALTH_DISTRICT_HINTS = (
+    "Shantytown Heights", "Dust Market", "Hearthstone District",
+    "Lower Warrens", "Markets Infinite", "Outer Wall", "Gutterglass Row",
+)
+
+_PUBLIC_HEALTH_CARE_FACTIONS = (
+    "Patchwork Saints",
+    "Glass Sigil",
+    "Wardens of Ash",
+    "Adventurers Guild",
+    "Sanctum Quarter healers",
+    "Tower Authority quarantine office",
+)
 
 
 def _extract_npcs_from_text(text: str, roster_names: List[str]) -> List[str]:
@@ -128,6 +138,201 @@ def _get_recently_featured_npcs(memory_entries: List[str], roster_names: List[st
         names = _extract_npcs_from_text(entry, roster_names)
         featured.update(names)
     return list(featured)
+
+
+def _dt_from_iso(value: object) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except Exception:
+        return None
+
+
+def _public_health_active_arcs(include_expired: bool = False) -> List[dict]:
+    """Return public-health arcs that should keep appearing in headlines/missions."""
+    raw = get_global_state(PUBLIC_HEALTH_ARC_STATE_KEY)
+    if isinstance(raw, dict):
+        arcs = raw.get("arcs", [])
+    elif isinstance(raw, list):
+        arcs = raw
+    else:
+        arcs = []
+
+    now = datetime.utcnow()
+    active = []
+    for arc in arcs:
+        if not isinstance(arc, dict):
+            continue
+        expires = _dt_from_iso(arc.get("expires_at"))
+        if include_expired or not expires or expires >= now:
+            active.append(arc)
+    return active
+
+
+def _save_public_health_arcs(arcs: List[dict]) -> None:
+    # Preserve top-level canon (e.g. false_cures / snake-oil leads) across re-saves;
+    # this writer otherwise replaces the whole blob and would silently drop it.
+    existing = get_global_state(PUBLIC_HEALTH_ARC_STATE_KEY)
+    payload = {
+        "updated_at": datetime.utcnow().isoformat(timespec="seconds"),
+        "arcs": arcs,
+    }
+    if isinstance(existing, dict) and existing.get("false_cures"):
+        payload["false_cures"] = existing["false_cures"]
+    set_global_state(PUBLIC_HEALTH_ARC_STATE_KEY, payload)
+
+
+def _mentions_public_health_crisis(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(re.search(r'\b' + re.escape(keyword) + r'\b', lower) for keyword in _PUBLIC_HEALTH_KEYWORDS)
+
+
+def _extract_public_health_districts(text: str) -> List[str]:
+    lower = (text or "").lower()
+    districts: List[str] = []
+
+    for district in _PUBLIC_HEALTH_DISTRICT_HINTS:
+        if district.lower() in lower:
+            districts.append(district)
+
+    try:
+        rows = raw_query(
+            "SELECT DISTINCT district FROM gazetteer_places "
+            "WHERE district IS NOT NULL AND district <> '' LIMIT 200"
+        ) or []
+        for row in rows:
+            district = str(row.get("district") or "").strip()
+            if district and district.lower() in lower and district not in districts:
+                districts.append(district)
+    except Exception:
+        pass
+
+    if districts:
+        return districts[:4]
+    return random.sample(list(_PUBLIC_HEALTH_DISTRICT_HINTS), k=2)
+
+
+def _public_health_arc_slug(text: str) -> str:
+    lower = (text or "").lower()
+    if "magic" in lower and ("resistant" in lower or "resist" in lower):
+        return "magic_resistant_fever"
+    if "flu" in lower:
+        return "undercity_flu_outbreak"
+    if "virus" in lower or "viral" in lower:
+        return "undercity_viral_outbreak"
+    if "plague" in lower:
+        return "undercity_plague_watch"
+    return "public_health_outbreak"
+
+
+def _public_health_arc_name(slug: str) -> str:
+    names = {
+        "magic_resistant_fever": "magic-resistant fever",
+        "undercity_flu_outbreak": "Undercity flu outbreak",
+        "undercity_viral_outbreak": "Undercity viral outbreak",
+        "undercity_plague_watch": "Undercity plague watch",
+        "public_health_outbreak": "public-health outbreak",
+    }
+    return names.get(slug, slug.replace("_", " "))
+
+
+def _upsert_public_health_arc_from_bulletin(bulletin: str) -> None:
+    """Turn outbreak-style bulletins into weeks-long campaign pressure."""
+    if not _mentions_public_health_crisis(bulletin):
+        return
+
+    now = datetime.utcnow()
+    slug = _public_health_arc_slug(bulletin)
+    all_arcs = _public_health_active_arcs(include_expired=True)
+    active_arcs = _public_health_active_arcs(include_expired=False)
+    arc = next((item for item in active_arcs if item.get("slug") == slug), None)
+
+    if arc is None:
+        duration = random.randint(PUBLIC_HEALTH_ARC_DAYS_MIN, PUBLIC_HEALTH_ARC_DAYS_MAX)
+        arc = {
+            "slug": slug,
+            "name": _public_health_arc_name(slug),
+            "status": "active",
+            "started_at": now.isoformat(timespec="seconds"),
+            "expires_at": (now + timedelta(days=duration)).isoformat(timespec="seconds"),
+            "headline_count": 0,
+            "mission_seed_count": 0,
+            "affected_districts": _extract_public_health_districts(bulletin),
+            "affected_populace": [
+                "families with sick elders",
+                "night-shift laborers",
+                "market runners",
+                "clinic volunteers",
+            ],
+            "care_factions": list(_PUBLIC_HEALTH_CARE_FACTIONS),
+            "mission_pressure": [
+                "recover mundane reagents that magic cannot replace",
+                "escort healers through frightened streets",
+                "find patient-zero records before officials bury them",
+                "protect quarantine lines and food deliveries",
+                "investigate why healing magic fails on the fever",
+            ],
+        }
+        all_arcs.append(arc)
+
+    arc["last_seen_at"] = now.isoformat(timespec="seconds")
+    arc["headline_count"] = int(arc.get("headline_count") or 0) + 1
+    arc["last_bulletin_excerpt"] = _strip_to_facts(bulletin)[:280]
+    current_districts = list(arc.get("affected_districts") or [])
+    for district in _extract_public_health_districts(bulletin):
+        if district not in current_districts:
+            current_districts.append(district)
+    arc["affected_districts"] = current_districts[:5]
+
+    _save_public_health_arcs(all_arcs)
+
+    district_text = ", ".join(arc.get("affected_districts") or ["the lower city"])
+    add_tension(
+        f"Public health crisis: {arc.get('name')} is active in {district_text}; "
+        "ordinary curatives and healing magic are unreliable, and clinics, families, "
+        "and care factions are asking for help."
+    )
+
+
+def _public_health_arc_prompt_block() -> str:
+    arcs = _public_health_active_arcs()
+    if not arcs:
+        return ""
+
+    lines = []
+    for arc in arcs[:3]:
+        districts = ", ".join(arc.get("affected_districts") or ["the lower city"])
+        cares = ", ".join((arc.get("care_factions") or list(_PUBLIC_HEALTH_CARE_FACTIONS))[:4])
+        expires = arc.get("expires_at", "ongoing")
+        lines.append(
+            f"- {arc.get('name', 'public-health outbreak')} in {districts}; "
+            f"care pressure from {cares}; active until about {expires}."
+        )
+
+    raw = get_global_state(PUBLIC_HEALTH_ARC_STATE_KEY)
+    false_cures = raw.get("false_cures", []) if isinstance(raw, dict) else []
+    fraud_block = ""
+    if false_cures:
+        fc_lines = [
+            f"- {fc.get('name', 'a street cure')}: {fc.get('truth', 'snake oil that does not work')}"
+            for fc in false_cures[:3]
+        ]
+        fraud_block = (
+            "\nKNOWN SNAKE-OIL / FRAUDULENT CURES — treat these as scams, NEVER report them as cures that work:\n"
+            + "\n".join(fc_lines)
+            + "\nIf such a 'cure' appears in a bulletin, frame it as a fraud preying on the desperate, a public "
+              "warning, or a thread someone should investigate — never as a real remedy."
+        )
+
+    return (
+        "\nONGOING PUBLIC-HEALTH ARC:\n"
+        + "\n".join(lines)
+        + "\nThis is not a one-night story. Keep it alive across weeks with follow-up headlines, "
+          "clinic updates, quarantine politics, scarcity, grief, disputed cures, and public pressure. "
+          "Healing magic should be unreliable against the sickness unless a later story resolves why."
+        + fraud_block
+    )
 
 
 def _load_variety_state() -> Dict:
@@ -1364,7 +1569,7 @@ async def check_development_tick() -> Optional[str]:
                     "Three FTA officials attempted to investigate the source. They have since requested reassignment.",
                 ])
                 bulletin_text = (
-                    f"**â›ª UNEXPLAINED OUTREACH — {district_a.upper()}**\n"
+                    f"**⛪ UNEXPLAINED OUTREACH — {district_a.upper()}**\n"
                     f"{action.capitalize()} in the {district_a} district. "
                     f"{tone} "
                     f"Witnesses describe a figure matching **{god_name}** leaving the scene, "
@@ -1375,7 +1580,7 @@ async def check_development_tick() -> Optional[str]:
                 # Higher risk suspicious god — the strings are visible
                 susp_note = god_notes[:120] if god_notes else "Motivations remain unclear."
                 bulletin_text = (
-                    f"**â›ª RELIGIOUS OUTREACH — {district_a.upper()}**\n"
+                    f"**⛪ RELIGIOUS OUTREACH — {district_a.upper()}**\n"
                     f"Followers of **{god_name}** ({god_domain[:60]}) have deployed {action} "
                     f"in the {district_a} district. Residents report genuine benefit. "
                     f"*Note: {susp_note}*\n"
@@ -1384,12 +1589,12 @@ async def check_development_tick() -> Optional[str]:
                 )
             # Suspicious outreach also quietly recruits — may plant mission hooks later
             logger.info(
-                f"â›ª Suspicious religious outreach: {god_name} in {district_a} "
+                f"⛪ Suspicious religious outreach: {god_name} in {district_a} "
                 f"(recruit risk {god.get('recruit_risk',50)}%)"
             )
         else:
             bulletin_text = (
-                f"**â›ª RELIGIOUS OUTREACH — {district_a.upper()}**\n"
+                f"**⛪ RELIGIOUS OUTREACH — {district_a.upper()}**\n"
                 f"The faithful of **{god_name}** ({god_domain[:60]}) have {action} "
                 f"in the {district_a} district. "
                 f"{random.choice(['Turnout exceeded expectations.','Residents welcomed the presence warmly.','Several converts were welcomed into the faith.','No strings attached, according to temple representatives.'])} "
@@ -1593,9 +1798,9 @@ def _build_world_lore() -> str:
     """Build the world-lore context block entirely from the DB.
 
     Sources:
-      global_state â†’ world_setting, world_currency, world_gods, world_key_npcs,
+      global_state → world_setting, world_currency, world_gods, world_key_npcs,
                      world_active_tensions
-      faction_reputation â†’ live faction list with descriptions, leaders, rep tier
+      faction_reputation → live faction list with descriptions, leaders, rep tier
     Placeholders {LIVE_CITY_DISTRICTS} and {LIVE_ROSTER_NPCS} are left intact
     so _build_prompt() can inject them as before.
     """
@@ -1693,15 +1898,14 @@ def _build_world_lore() -> str:
 
     # --- Active tensions (from global_state — updated by lifecycle/events) ---
     try:
-        rows = _rq("SELECT state_value FROM global_state WHERE state_key = 'world_active_tensions'") or []
-        if rows:
-            import json as _j
-            tensions = rows[0]["state_value"]
-            if isinstance(tensions, str): tensions = _j.loads(tensions)
-            if tensions:
-                lines.append("ACTIVE TENSIONS:")
-                for t in tensions:
-                    lines.append(f"- {t}")
+        # Tensions are rows now (`world_tensions`); go through the accessor
+        # rather than decoding a global_state blob that no longer holds them.
+        from src.db_api import get_active_tensions as _tensions
+        tensions = _tensions()
+        if tensions:
+            lines.append("ACTIVE TENSIONS:")
+            for t in tensions:
+                lines.append(f"- {t}")
     except Exception:
         pass
 
@@ -1820,6 +2024,32 @@ def _read_memory() -> List[str]:
         return []
 
 
+def _fit_num_ctx(prompt: str, reply_tokens: int = 1024) -> int:
+    """Choose an Ollama context window that actually fits this prompt plus the
+    planned reply.
+
+    An oversized prompt against a too-small num_ctx is silently truncated by
+    Ollama and yields empty/garbage output. This is exactly what killed the
+    hourly bulletin: as the world grew, the ~12k-token bulletin prompt was being
+    sent against num_ctx=8192, so the model returned a 1-character reply
+    (done_reason=length) every cycle. Fitting the window to the prompt restores
+    real generation and prevents silent recurrence as context blocks grow.
+
+    Grows in steps and is capped so we never blow up VRAM/compute.
+    """
+    needed = len(prompt) // 4 + reply_tokens + 768  # +overhead for system msg / chat template
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            if cand > 8192:
+                logger.info(f"📰 num_ctx fitted to {cand} (prompt ~{len(prompt)//4} tok + reply {reply_tokens})")
+            return cand
+    logger.warning(
+        f"📰 bulletin prompt ~{len(prompt)//4} tok exceeds the 32k context budget — "
+        f"output may truncate; trim the world-context blocks in _build_prompt"
+    )
+    return 32768
+
+
 # ---------------------------------------------------------------------------
 # Dual timestamp: real-world date + Tower time (year offset +10 from 2026 = 2036)
 # ---------------------------------------------------------------------------
@@ -1833,7 +2063,7 @@ def _dual_timestamp() -> str:
     tower = now.replace(year=now.year + TOWER_YEAR_OFFSET)
     real_str  = now.strftime("%Y-%m-%d %H:%M")
     tower_str = tower.strftime("%d %b %Y, %H:%M")
-    return f"{real_str} â”‚ Tower: {tower_str}"
+    return f"{real_str} | Tower: {tower_str}"
 
 
 # ---------------------------------------------------------------------------
@@ -2020,6 +2250,10 @@ def _write_memory(bulletin: str) -> None:
             facts=cleaned,
             news_type="bulletin"
         )
+        try:
+            _upsert_public_health_arc_from_bulletin(bulletin)
+        except Exception as arc_error:
+            logger.error(f"Public health arc update error: {arc_error}")
     except Exception as e:
         logger.error(f"News memory write error: {e}")
 
@@ -2260,7 +2494,7 @@ RULES:
                 "model": ollama_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
-                "options": {"num_predict": 1024, "num_ctx": 12288, "think": True},
+                "options": {"num_predict": 1024, "num_ctx": _fit_num_ctx(prompt, 1024), "think": True},
             },
             timeout=600.0,
             caller="news_types",
@@ -2302,7 +2536,13 @@ def _load_live_roster() -> List[Dict]:
     """Load all alive/injured NPCs from MySQL npcs table (falls back to file)."""
     try:
         from src.db_api import raw_query as _rq
-        rows = _rq("SELECT name, faction, role, status, location, data_json FROM npcs WHERE status IN ('alive','injured','undead','doppelganger') ORDER BY name") or []
+        # `rank` and `species` are REAL columns and were missing from this
+        # SELECT, while _build_live_roster_block below reads n.get("rank") --
+        # so every roster line rendered a blank rank and the model was free to
+        # invent one. That is how the Guildmaster of the Adventurers Guild got
+        # introduced to the city as "Senior Adventurer". `rank` is a MySQL 8
+        # reserved word: backtick it.
+        rows = _rq("SELECT id, name, faction, `rank`, species, role, status, location, data_json FROM npcs WHERE status IN ('alive','injured','undead','doppelganger') ORDER BY name") or []
         if rows:
             result = []
             for row in rows:
@@ -2312,8 +2552,12 @@ def _load_live_roster() -> List[Dict]:
                         dj = json.loads(dj)
                     except Exception:
                         dj = {}
-                npc = {**dj, "name": row["name"], "faction": row["faction"],
+                # Blob first, columns overlaid -- the column is authoritative.
+                npc = {**dj, "_db_id": row["id"], "name": row["name"], "faction": row["faction"],
                        "role": row["role"], "status": row["status"], "location": row["location"]}
+                for col in ("rank", "species"):
+                    if row.get(col):
+                        npc[col] = row[col]
                 result.append(npc)
             return result
     except Exception as e:
@@ -2344,8 +2588,8 @@ def _build_live_roster_block(max_npcs: int = 6, recently_featured: List[str] = N
         is_recent = name.lower() in recently_featured_lower
 
         has_secret   = bool(n.get("secret"))
-        has_revealed = bool(n.get("revealed_secrets"))
-        has_history  = len(n.get("history", [])) > 2
+        has_revealed = has_revealed_secrets(n.get("_db_id") or 0)
+        has_history  = get_npc_history_count(n.get("_db_id") or 0) > 2
         is_interesting = has_secret or has_revealed or has_history
 
         if is_interesting:
@@ -2370,6 +2614,12 @@ def _build_live_roster_block(max_npcs: int = 6, recently_featured: List[str] = N
     prioritized = interesting_fresh + mundane_fresh + interesting_recent + mundane_recent
     chosen = prioritized[:max_npcs]
 
+    try:
+        from src.canon_guard import protected_people
+        _protected = protected_people()
+    except Exception:
+        _protected = {}
+
     lines = ["ROSTER NPCs (LIVE from city records — use for conflict/drama pieces — do NOT kill them in bulletins):"]
     for n in chosen:
         name    = n.get("name", "Unknown")
@@ -2379,6 +2629,9 @@ def _build_live_roster_block(max_npcs: int = 6, recently_featured: List[str] = N
         loc     = n.get("location", "")
         role    = n.get("role", "")
         status  = n.get("status", "alive")
+        # "do NOT kill them" covered exactly one way to remove someone. These
+        # people also cannot be suspended, arrested, demoted, or retitled.
+        protected = name.lower() in _protected
         # Build a one-liner like the old hardcoded format
         desc_parts = []
         if role:
@@ -2390,9 +2643,17 @@ def _build_live_roster_block(max_npcs: int = 6, recently_featured: List[str] = N
                 desc_parts.append(mot)
         desc = "; ".join(desc_parts) if desc_parts else "active in the city"
         status_tag = " [INJURED]" if status == "injured" else ""
+        if protected:
+            status_tag += " [STANDING FIXED — cannot be killed, arrested, suspended, demoted, or retitled]"
         loc_tag    = f", {loc.split(',')[0].strip()}" if loc else ""
         lines.append(
             f"- {name} ({species}, {faction}, {rank}{loc_tag}){status_tag} — {desc}"
+        )
+    if any(n.get("name", "").lower() in _protected for n in chosen):
+        lines.append(
+            "A person marked STANDING FIXED holds their post right now. Write them acting, "
+            "ruling, refusing, or being criticised — never losing the post. If your story "
+            "needs someone to fall, invent a generic subordinate instead."
         )
     return "\n".join(lines)
 
@@ -2405,7 +2666,7 @@ def _get_alive_roster_names() -> List[str]:
 def _load_npc_status_blocks() -> tuple[str, str, list, list]:
     """
     Returns (deceased_block, injured_block, injured_names, dead_names) for bulletin prompt injection.
-    Pulls from npc_roster.json so the AI never writes about dead NPCs as if alive,
+    Pulls from npcs DB table so the AI never writes about dead NPCs as if alive,
     and can reference currently injured NPCs by name in dynamic bulletin types.
     """
     try:
@@ -2486,6 +2747,13 @@ def _build_prompt(memory_entries: List[str]) -> str:
     # Combine hardcoded types with today's AI-generated types
     all_types = _BULLETIN_TYPES + _load_generated_news_types()
     mission_block = _parse_mission_board()
+    public_health_block = _public_health_arc_prompt_block()
+    if public_health_block:
+        all_types += [
+            "a follow-up headline on the ongoing magic-resistant sickness and its impact on clinics, families, and district politics",
+            "a public-health update about quarantine pressure, failed cures, or care factions responding to an active outbreak",
+            "a street-level report from people affected by the ongoing outbreak, focusing on what help they need now",
+        ] * 2
 
     # Get roster names and find recently featured NPCs
     roster_names = _get_alive_roster_names()
@@ -2647,7 +2915,7 @@ def _build_prompt(memory_entries: List[str]) -> str:
 {old_news_block}
 {party_context_block}
 {commercial_block}
-{mission_block}{recent_block}
+{mission_block}{public_health_block}{recent_block}
 
 ---
 TASK: Write ONE TNN Evening Report segment of type: {bulletin_type}
@@ -2687,9 +2955,9 @@ ANCHOR DELIVERY — Your prose must:
 - ANCHOR DOES NOT EDITORIALIZE: Report facts. Let the facts carry the weight.
 - SOMETHING HAPPENED: A story requires an event. Report who did what, where, and what it means.
 
-â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+===============================================================================
 CRITICAL QWEN FILTERS — THESE ARE HARD RULES. VIOLATIONS WILL BE REJECTED.
-â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+===============================================================================
 
 EC (ESSENCE COINS) USAGE — MANDATORY:
 EC is ONLY used for actual TANGIBLE purchases of specific goods or services.
@@ -2698,25 +2966,25 @@ EC is NEVER minted/traded as a commodity. Players mint EC when they want to trad
 Kharma is earned through deeds and stored on characters — it is NOT a traded currency and never mentioned in bulletins.
 
 FORBIDDEN EC PATTERNS (your output will be REJECTED if it contains ANY of these):
-âœ— "X EC per person/life/soul/head" — FORBIDDEN (e.g. "120 EC per person smuggled" is WRONG)
-âœ— "X EC per [victim count/abstract]" — FORBIDDEN
-âœ— "X EC in [abstract]" — FORBIDDEN (e.g. "47 EC in shattered glass" is WRONG)
-âœ— "X EC worth of [emotion/chaos/despair]" — FORBIDDEN
-âœ— "bleeding EC" / "EC from fingertips" — FORBIDDEN
-âœ— "the weight of X EC" (when not literal) — FORBIDDEN
-âœ— EC as counting victims, smuggled people, or lives — ABSOLUTELY FORBIDDEN
-âœ— "X EC reward/bounty for [info/evidence]" — FORBIDDEN. Rewards are Kharma-based or specific goods, NOT abstract EC amounts.
-âœ— "X EC increments" — FORBIDDEN. Don't count things in EC units.
-âœ— "smuggled EC" / "trading EC" — FORBIDDEN. EC is not a commodity to be smuggled or traded between NPCs.
-âœ— "recovery costs in X EC" — FORBIDDEN. Don't use EC for abstract cost counting.
-âœ— "X EC for the shard/ledger/reward" — FORBIDDEN when the shard/ledger is not an actual good being purchased.
+✗ "X EC per person/life/soul/head" — FORBIDDEN (e.g. "120 EC per person smuggled" is WRONG)
+✗ "X EC per [victim count/abstract]" — FORBIDDEN
+✗ "X EC in [abstract]" — FORBIDDEN (e.g. "47 EC in shattered glass" is WRONG)
+✗ "X EC worth of [emotion/chaos/despair]" — FORBIDDEN
+✗ "bleeding EC" / "EC from fingertips" — FORBIDDEN
+✗ "the weight of X EC" (when not literal) — FORBIDDEN
+✗ EC as counting victims, smuggled people, or lives — ABSOLUTELY FORBIDDEN
+✗ "X EC reward/bounty for [info/evidence]" — FORBIDDEN. Rewards are Kharma-based or specific goods, NOT abstract EC amounts.
+✗ "X EC increments" — FORBIDDEN. Don't count things in EC units.
+✗ "smuggled EC" / "trading EC" — FORBIDDEN. EC is not a commodity to be smuggled or traded between NPCs.
+✗ "recovery costs in X EC" — FORBIDDEN. Don't use EC for abstract cost counting.
+✗ "X EC for the shard/ledger/reward" — FORBIDDEN when the shard/ledger is not an actual good being purchased.
 
 ALLOWED EC PATTERNS (ONLY these are acceptable):
-âœ“ "a sword costs 150 EC" — selling a specific tangible good
-âœ“ "she paid 75 EC for information" — paying a specific informant for a specific thing
-âœ“ "the smithy wants 200 EC for repairs" — specific service with a named provider
-âœ“ "stole 300 EC from the warehouse" — actual theft of currency itself
-âœ“ "vials cost 30 EC each" — specific goods with a price
+✓ "a sword costs 150 EC" — selling a specific tangible good
+✓ "she paid 75 EC for information" — paying a specific informant for a specific thing
+✓ "the smithy wants 200 EC for repairs" — specific service with a named provider
+✓ "stole 300 EC from the warehouse" — actual theft of currency itself
+✓ "vials cost 30 EC each" — specific goods with a price
 
 MINIMUM: Only mention EC if describing an ACTUAL TRANSACTION with a specific good/service and a named NPC/vendor.
 MAXIMUM: One EC price mention per bulletin (two ONLY if the bulletin is specifically about commerce/prices).
@@ -2727,7 +2995,7 @@ Do NOT mention Rifts, Rift residue, tears in reality, or dimensional anomalies U
 
 FORMAT:
 Each sentence should be on its own line. Do NOT run sentences together without line breaks.
-â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+===============================================================================
 
 - If your response contains anything other than the bulletin itself, you have failed."""
 
@@ -2778,7 +3046,7 @@ OUTPUT RULES:
 
 def _load_gazetteer_locations() -> tuple[list, list, list]:
     """
-    Load valid locations from gazetteer DB table (falls back to city_gazetteer.json).
+    Load valid locations from gazetteer DB table.
     Returns (districts, establishments, transit) lists.
     """
     data = None
@@ -2895,21 +3163,22 @@ async def _fact_check_bulletin(draft: str) -> str:
 
     try:
         from src.db_api import raw_query as _rq
-        rows = _rq("SELECT name, faction, role, status, data_json FROM npcs ORDER BY name")
+        rows = _rq("SELECT name, faction, `rank`, role, status, data_json FROM npcs ORDER BY name")
         for row in rows:
             name    = row.get("name", "")
             faction = row.get("faction", "Independent") or "Independent"
             status  = row.get("status", "alive") or "alive"
             if not name:
                 continue
-            # Pull rank/role from data_json if available
+            # `rank` is a real column -- prefer it, and fall back to the blob
+            # only for installs whose column has not been backfilled.
             dj = row.get("data_json") or {}
             if isinstance(dj, str):
                 try:
                     import json as _j; dj = _j.loads(dj)
                 except Exception:
                     dj = {}
-            rank = dj.get("rank", "") or row.get("role", "")
+            rank = row.get("rank") or dj.get("rank", "") or row.get("role", "")
             role = dj.get("role", "") or row.get("role", "")
 
             if status == "dead":
@@ -2981,7 +3250,7 @@ Output the corrected bulletin only. No preamble."""
                     {"role": "user", "content": prompt},
                 ],
                 "stream": False,
-                "options": {"num_predict": 1024, "num_ctx": 8192, "think": True},
+                "options": {"num_predict": 2048, "num_ctx": _fit_num_ctx(prompt, 2048), "think": True},
             },
             timeout=600.0,
             caller="edit_bulletin",
@@ -3007,7 +3276,7 @@ Output the corrected bulletin only. No preamble."""
         lines_ok = result_lines >= max(2, orig_lines - 1)
 
         if words_ok and lines_ok:
-            logger.info("âœ… Fact-check: bulletin validated/corrected")
+            logger.info("✅ Fact-check: bulletin validated/corrected")
             return result
         else:
             logger.warning(
@@ -3073,7 +3342,7 @@ RULES:
                 "model": ollama_model,
                 "messages": [{"role": "user", "content": editor_prompt}],
                 "stream": False,
-                "options": {"num_predict": 1200, "num_ctx": 8192, "think": True},
+                "options": {"num_predict": 1200, "num_ctx": _fit_num_ctx(editor_prompt, 1200), "think": True},
             },
             timeout=300.0,
             caller="editor",
@@ -3158,10 +3427,15 @@ def _apply_death_honorifics(bulletin: str, dead_names: list) -> str:
 # Main async generator
 # ---------------------------------------------------------------------------
 
-async def generate_bulletin() -> Optional[str]:
+# How many extra generations a rejected bulletin gets before the hour is
+# skipped. Bounded so a persistently broken model cannot spin the GPU all night.
+_MAX_BULLETIN_ATTEMPTS = 2
+
+
+async def generate_bulletin(_attempt: int = 0) -> Optional[str]:
     """
     Generate a fresh bulletin via local Ollama.
-    Saves result to news_memory.txt. Returns the bulletin string or None.
+    Saves result to news_memory DB table. Returns the bulletin string or None.
     """
     import re as _re
     memory = _read_memory()
@@ -3177,7 +3451,7 @@ async def generate_bulletin() -> Optional[str]:
                 "model": ollama_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
-                "options": {"num_predict": 900, "num_ctx": 8192, "think": False},
+                "options": {"num_predict": 900, "num_ctx": _fit_num_ctx(prompt, 900), "think": False},
             },
             timeout=600.0,
             caller="generate_bulletin",
@@ -3332,13 +3606,45 @@ async def generate_bulletin() -> Optional[str]:
             bulletin = '\n'.join(_content_lns).strip()
 
         if bulletin:
-            # Validate bulletin has proper content (not just a title)
-            bulletin_lines = bulletin.strip().splitlines()
-            if len(bulletin_lines) < 2 or len(bulletin.strip()) < 50:
-                import logging
-                logging.getLogger(__name__).warning(
-                    f"📰 Bulletin too short ({len(bulletin_lines)} lines, {len(bulletin)} chars) — may be malformed: {bulletin[:100]}..."
-                )
+            # CANON GATE — the last thing between a hallucinated coup and world
+            # memory. Bulletins are persisted to news_memory and read back as
+            # context by later prompts, so one invented suspension becomes the
+            # premise of everything written after it. Drop it rather than post
+            # it: a missed hourly bulletin costs nothing, a deposed Guildmaster
+            # costs every bulletin that follows.
+            import logging as _lg
+            _log = _lg.getLogger(__name__)
+            _reject = None
+
+            _violations = []
+            try:
+                from src.canon_guard import check as _canon_check
+                _violations = _canon_check(bulletin)
+            except Exception as _cg_err:
+                _log.debug(f"canon guard unavailable: {_cg_err}")
+            if _violations:
+                _reject = f"contradicts standing ({len(_violations)}): {_violations[0][:160]}"
+
+            # A malformed bulletin used to be WARNED about and then posted and
+            # persisted anyway -- that is where "bulletins with no info or half
+            # a sentence" came from. A truncated reply is a FAILED GENERATION,
+            # not a short news day, so it is now a rejection like any other.
+            _lines = bulletin.strip().splitlines()
+            if _reject is None and (len(_lines) < 2 or len(bulletin.strip()) < 50):
+                _reject = (f"malformed/truncated ({len(_lines)} lines, "
+                           f"{len(bulletin.strip())} chars): {bulletin[:80]!r}")
+
+            if _reject:
+                # Force a rewrite rather than silently losing the hour. Refusing
+                # without regenerating is how the board goes quiet; posting the
+                # bad draft is how it fills with half sentences. Neither.
+                if _attempt < _MAX_BULLETIN_ATTEMPTS:
+                    _log.warning("📰 Bulletin rejected (%s) — regenerating (attempt %d/%d)",
+                                 _reject, _attempt + 2, _MAX_BULLETIN_ATTEMPTS + 1)
+                    return await generate_bulletin(_attempt=_attempt + 1)
+                _log.error("📰 Bulletin dropped after %d attempts — last reason: %s",
+                           _MAX_BULLETIN_ATTEMPTS + 1, _reject)
+                return None
             # Ensure proper separation between timestamp and content
             # Use double-newline for better Discord embed rendering
             _write_memory(bulletin)
@@ -3823,7 +4129,7 @@ def _prose_to_tags(prose: str) -> str:
 
 
 def _load_sd_prompts() -> dict:
-    """Load NPC name â†’ SD prompt lookup from MySQL npc_appearances (falls back to file)."""
+    """Load NPC name → SD prompt lookup from MySQL npc_appearances (falls back to file)."""
     try:
         from src.db_api import raw_query as _rq
         rows = _rq("SELECT npc_name, appearance_json FROM npc_appearances WHERE appearance_json IS NOT NULL") or []
@@ -3992,7 +4298,7 @@ async def _prompt_agent(
             f"Scene action: {scene_action}\n"
             f"Location context: {loc_tags}\n\n"
             f"Output ONLY the comma-separated phrases in the required order "
-            f"(story event FIRST â†’ location â†’ atmosphere â†’ characters last)."
+            f"(story event FIRST → location → atmosphere → characters last)."
         )
 
     mistral_tags = ""
@@ -4006,7 +4312,7 @@ async def _prompt_agent(
                     {"role": "user",   "content": agent_user},
                 ],
                 "stream": False,
-                "options": {"num_predict": 256, "num_ctx": 8192, "think": True},
+                "options": {"num_predict": 256, "num_ctx": _fit_num_ctx(f"{agent_system}{agent_user}", 256), "think": True},
             },
             timeout=45.0,
             caller="image_tags",
@@ -4088,7 +4394,7 @@ async def _prompt_agent(
         mistral_tags = ", ".join(p for p in parts if p)
         logger.info(f"🤖 Prompt agent: self-lookup fallback assembled {len(parts)} blocks + atmosphere")
 
-    # Photorealistic: agent already ordered environment â†’ story â†’ character (brief).
+    # Photorealistic: agent already ordered environment → story → character (brief).
     # Don't prepend char_tag — it would push character focus to the high-weight start position.
     # Anime: keep legacy order with char_tag up front (AnimagineXL expects that).
     if is_anime_local:
@@ -4146,21 +4452,25 @@ def _find_parties_in_text(text: str) -> list[tuple[str, str, str]]:
     Scan text for known party names.
     Returns list of (party_name, visual_description, home_district_key).
     """
-    profiles_dir = Path(__file__).resolve().parent.parent / "campaign_docs" / "party_profiles"
-    if not profiles_dir.exists():
+    try:
+        rows = raw_query("SELECT party_name, profile_json FROM party_profiles WHERE status='active'") or []
+    except Exception:
         return []
     found = []
     text_lower = text.lower()
-    for path in profiles_dir.glob("*.json"):
-        try:
-            profile = json.loads(path.read_text(encoding="utf-8"))
-            name = profile.get("name", "")
-            if name and name.lower() in text_lower:
-                visual = profile.get("visual", "")
-                home   = _get_party_home_district(profile)
-                found.append((name, visual, home))
-        except Exception:
+    for row in rows:
+        name = row.get("party_name", "")
+        if not name or name.lower() not in text_lower:
             continue
+        pj = row.get("profile_json") or {}
+        if isinstance(pj, str):
+            try:
+                pj = json.loads(pj)
+            except Exception:
+                pj = {}
+        visual = pj.get("visual", "")
+        home   = _get_party_home_district(pj)
+        found.append((name, visual, home))
     return found
 
 
@@ -4439,6 +4749,106 @@ async def _build_image_prompt(memory_entries: List[str]) -> tuple:
 # NPC portrait generator — character bio card images
 # ---------------------------------------------------------------------------
 
+async def _generate_npc_action_ref(
+    *,
+    npc_name: str,
+    npc_class: str,
+    npc_faction: str,
+    npc_role: str,
+    npc_loc: str,
+    npc_species: str,
+    sd_appearance: str,
+    portrait_bytes: bytes,
+    base_payload: dict,
+    base_negative: str,
+    a1111_url: str,
+    a1111_model: str,
+    is_player_char: bool,
+) -> None:
+    """Generate one ref_002+ action shot from the canonical ref_001 portrait."""
+    if os.getenv("NPC_ACTION_REFS_ENABLED", "1").lower() in {"0", "false", "no"}:
+        return
+    if not portrait_bytes:
+        return
+
+    import base64
+    import io as _io
+    import httpx
+
+    try:
+        from src.db_api import pick_npc_action_prompt
+        action = pick_npc_action_prompt(npc_class or npc_role or "adventurer")
+    except Exception as e:
+        logger.warning(f"NPC action prompt pick failed for {npc_name}: {e}")
+        return
+
+    action_prompt = action.get("action_prompt") or ""
+    action_label = action.get("action_label") or "action"
+    class_key = action.get("class_name") or "adventurer"
+    if not action_prompt:
+        return
+
+    prompt = (
+        f"{sd_appearance}, {action_prompt}, "
+        "same exact person as the reference image, same face, same eyes, same facial markings, "
+        "same species anatomy, same recognizable outfit and faction colors, "
+        f"{npc_faction} context, {npc_loc or 'the Undercity'} background, "
+        "dynamic cinematic fantasy action scene, sharp focus, high detail"
+    )
+    negative = (
+        f"{base_negative}, different person, changed face, changed identity, face swap, "
+        "unrecognizable face, duplicate person, extra character, crowd focus, helmet covering face, "
+        "mask covering face, text, watermark"
+    )
+
+    payload = dict(base_payload)
+    payload.update({
+        "prompt": prompt,
+        "negative_prompt": negative,
+        "seed": random.randint(1, 999999),
+        "restore_faces": False,
+    })
+
+    try:
+        from src.image_ref import to_img2img_payload, save_npc_action_ref
+
+        img2img_payload = to_img2img_payload(
+            payload,
+            portrait_bytes,
+            float(os.getenv("NPC_ACTION_REF_DENOISE", "0.72")),
+        )
+
+        from src import comfy_client
+
+        data = await comfy_client.generate(
+            img2img_payload,
+            label="NPC_ACTION_REF",
+            checkpoint=a1111_model,
+            timeout=float(os.getenv("NPC_ACTION_REF_TIMEOUT", "600")),
+        )
+        action_bytes = base64.b64decode(data["images"][0])
+
+        save_npc_action_ref(
+            npc_name,
+            action_bytes,
+            metadata={
+                "class_name": npc_class,
+                "class_key": class_key,
+                "action_label": action_label,
+                "faction": npc_faction,
+                "role": npc_role,
+                "location": npc_loc,
+                "species": npc_species,
+                "is_player_char": is_player_char,
+                "source": "npc_portrait_loop_action_ref",
+                "base_ref": "ref_001.png",
+            },
+        )
+        logger.info(f"NPC action ref generated: {npc_name} ({class_key}/{action_label})")
+    except Exception as e:
+        logger.warning(f"NPC action ref generation failed for {npc_name}: {e}")
+
+
 async def generate_npc_portrait() -> tuple:
     """
     Generate a character portrait image for a random NPC from the DB.
@@ -4463,10 +4873,12 @@ async def generate_npc_portrait() -> tuple:
     from src.db_api import raw_query
     import json as _json
 
-    _is_player_char = random.random() < 0.30  # 30% chance it's a player character portrait
+    # Player-character portraits DISABLED 2026-07-12 (user: "we have enough now").
+    # The PC branch below is kept intact so this is a one-line re-enable later.
+    _is_player_char = False
 
     sd_appearance = ""
-    npc_name = npc_faction = npc_rank = npc_role = npc_loc = ""
+    npc_name = npc_faction = npc_rank = npc_role = npc_loc = npc_class = ""
     npc_species = "human"  # safe default for alt-universe species lookup
     _species_negative = ""
 
@@ -4508,6 +4920,7 @@ async def generate_npc_portrait() -> tuple:
                 (_pc.get("oracle_notes", "") or "")[:120]
             )[:150].strip()
             npc_role    = str(_classes)
+            npc_class   = str(_classes)
             npc_rank    = f"Level {_level}" if _level else ""
             npc_loc     = "the Undercity"
             npc_species = _race
@@ -4580,6 +4993,12 @@ async def generate_npc_portrait() -> tuple:
         npc_role    = _row.get("role", "") or _dj.get("role", "")
         npc_loc     = _row.get("location", "the Undercity") or _dj.get("location", "the Undercity")
         npc_species = _row.get("species") or _dj.get("species", "human")
+        _stats = _dj.get("stats") or {}
+        if not isinstance(_stats, dict):
+            _stats = {}
+        npc_class = (
+            str(_stats.get("class") or _dj.get("dnd_class") or _dj.get("class") or npc_role or "Adventurer")
+        )
 
         _app_json = _row.get("appearance_json") or {}
         if isinstance(_app_json, str):
@@ -4619,8 +5038,12 @@ async def generate_npc_portrait() -> tuple:
     ]
     _bg = random.choice(_bg_options)
 
-    # 1-in-5 chance: alt-universe furry version of the NPC
-    _is_alt_universe = random.random() < 0.20
+    # 1-in-5 chance: alt-universe furry version of the NPC.
+    # Tabaxi already have a strict humanoid catfolk anatomy target; sending them
+    # through the generic anthro branch tends to produce literal animal heads.
+    from src.npc_appearance import current_visual_species as _current_visual_species_for_alt
+    _current_species_for_alt = _current_visual_species_for_alt(npc_species).lower() if npc_species else ""
+    _is_alt_universe = random.random() < 0.20 and "tabaxi" not in _current_species_for_alt
 
     if _is_alt_universe:
         A1111_MODEL = "sd_novaFurryXL_ilV160"
@@ -4790,24 +5213,19 @@ async def generate_npc_portrait() -> tuple:
         await record_a1111_failure("npc_portrait", f"busy after traffic-cop wait: {_decision.reason}", url=A1111_URL)
         return None, None, None
     _last_a1111_error = ""
-    async with a1111_lock:
-        from src.a1111_runtime import cool_down_a1111_after_generation, ensure_a1111_model
-        await ensure_a1111_model(A1111_MODEL, label="PORTRAIT", url=A1111_URL)
-        for _att in range(2):
-            try:
-                async with httpx.AsyncClient(timeout=600.0) as _c:
-                    _r = await _c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=_payload)
-                    _r.raise_for_status()
-                    img_bytes = base64.b64decode(_r.json()["images"][0])
-                    from src.a1111_health import record_a1111_success
-                    await record_a1111_success("npc_portrait")
-                    await cool_down_a1111_after_generation()
-                    break
-            except Exception as _ae:
-                _last_a1111_error = repr(_ae)
-                logger.warning(f"🎨 Portrait attempt {_att+1}/2: {_ae}")
-                if _att == 0:
-                    await asyncio.sleep(10)
+    from src import comfy_client
+    for _att in range(2):
+        try:
+            _data = await comfy_client.generate(_payload, label="npc_portrait", checkpoint=A1111_MODEL)
+            img_bytes = base64.b64decode(_data["images"][0])
+            from src.a1111_health import record_a1111_success
+            await record_a1111_success("npc_portrait")
+            break
+        except Exception as _ae:
+            _last_a1111_error = repr(_ae)
+            logger.warning(f"🎨 Portrait attempt {_att+1}/2: {_ae}")
+            if _att == 0:
+                await asyncio.sleep(10)
 
     if not img_bytes:
         from src.a1111_health import record_a1111_failure
@@ -4818,23 +5236,12 @@ async def generate_npc_portrait() -> tuple:
         )
         return None, None, None
 
-    # Crop watermark strip
-    try:
-        from PIL import Image as _PIL
-        _img = _PIL.open(_io.BytesIO(img_bytes))
-        _w, _h = _img.size
-        _img = _img.crop((0, 0, _w, _h - 52))
-        _buf = _io.BytesIO()
-        _img.save(_buf, format="PNG")
-        img_bytes = _buf.getvalue()
-    except Exception:
-        pass
-
     npc_data = {
         "name": npc_name,
         "faction": npc_faction,
         "rank": npc_rank,
         "role": npc_role,
+        "class_name": npc_class,
         "location": npc_loc,
         "alt_universe": _is_alt_universe,
         "is_player_char": _is_player_char,
@@ -4849,6 +5256,7 @@ async def generate_npc_portrait() -> tuple:
                 "faction": npc_faction,
                 "rank": npc_rank,
                 "role": npc_role,
+                "class_name": npc_class,
                 "location": npc_loc,
                 "alt_universe": _is_alt_universe,
                 "is_player_char": _is_player_char,
@@ -4858,17 +5266,27 @@ async def generate_npc_portrait() -> tuple:
     except Exception as e:
         logger.warning(f"NPC portrait ref save failed for {npc_name}: {e}")
 
+    if not _is_alt_universe:
+        await _generate_npc_action_ref(
+            npc_name=npc_name,
+            npc_class=npc_class,
+            npc_faction=npc_faction,
+            npc_role=npc_role,
+            npc_loc=npc_loc,
+            npc_species=npc_species,
+            sd_appearance=sd_appearance,
+            portrait_bytes=img_bytes,
+            base_payload=_payload,
+            base_negative=_neg,
+            a1111_url=A1111_URL,
+            a1111_model=A1111_MODEL,
+            is_player_char=_is_player_char,
+        )
+
     if _is_alt_universe:
         caption = f"[Alt Universe] {npc_name} — {npc_faction}"
     else:
         caption = f"{npc_name} — {npc_rank or npc_role}, {npc_faction}" if (npc_rank or npc_role) else f"{npc_name} — {npc_faction}"
-
-    # Free VRAM after portrait so Ollama can use the GPU
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as _uc:
-            await _uc.post(f"{A1111_URL}/sdapi/v1/unload-checkpoint")
-    except Exception:
-        pass
 
     logger.info(f"🎨 Portrait generated: {npc_name} ({npc_faction}){' [ALT UNIVERSE]' if _is_alt_universe else ''}")
     return img_bytes, npc_data, caption
@@ -4902,7 +5320,7 @@ async def generate_bulletin_draft() -> tuple:
                 "model": ollama_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
-                "options": {"num_predict": 1024, "num_ctx": 8192, "think": True},
+                "options": {"num_predict": 2048, "num_ctx": _fit_num_ctx(prompt, 2048), "think": True},
             },
             timeout=600.0,
             caller="bulletin_draft",
@@ -5015,5 +5433,7 @@ def next_interval_seconds() -> int:
 
 
 def next_image_interval_seconds() -> int:
-    """Randomised 2–4 hour interval between story images."""
-    return random.randint(2 * 60 * 60, 4 * 60 * 60)
+    """Randomised 5-8 hour interval between story images.
+    Slowed from 2-4h on 2026-07-12 -- images were posting too fast and the
+    A1111 GPU draw adds up (peak power pricing on weekdays)."""
+    return random.randint(5 * 60 * 60, 8 * 60 * 60)

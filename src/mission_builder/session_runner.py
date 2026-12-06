@@ -94,6 +94,12 @@ def extract_scenes(module_html_path: Path) -> list[dict]:
             "location":   location,
         })
 
+    if not scenes:
+        import logging as _log
+        _log.getLogger(__name__).info(
+            f"extract_scenes: no Scene N headings found in {module_html_path.name} "
+            f"({len(text)} chars) — session runner will have no scenes"
+        )
     return scenes
 
 

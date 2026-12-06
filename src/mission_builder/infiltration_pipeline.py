@@ -13,11 +13,11 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -34,7 +34,6 @@ from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_
 OUTPUT_BASE = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 
 _INFILTRATION_KEYWORDS = {
@@ -72,6 +71,82 @@ OBJECTIVES = [
     "introduce a false witness or source",
     "recover memory, vision, or testimony",
     "confirm whether a target is alive",
+]
+
+# Concrete occasions that give a believable reason to be inside without obvious
+# weapons. `venue_kind` picks the matching venue type (society vs cult). Each
+# drives the contact briefing and the cover.
+INFILTRATION_EVENTS = [
+    {"event": "Grand Masquerade Ball", "venue_kind": "society", "dress": "formal masque attire with a mask",
+     "weapons": "no visible weapons -- though a mask and gown make a concealed blade easier (Sleight of Hand to hide one)",
+     "access": "the ballroom and galleries, and, for the bold, the private wings upstairs"},
+    {"event": "Charity Gala and Auction", "venue_kind": "society", "dress": "formal eveningwear",
+     "weapons": "strictly no weapons; there is a coat-check and a polite pat-down at the door",
+     "access": "the auction floor, the donor lounges, and the secure lot-room behind them"},
+    {"event": "Art Unveiling and Salon", "venue_kind": "society", "dress": "refined gallery attire",
+     "weapons": "no weapons -- the host frowns on anything that might 'damage the collection'",
+     "access": "the gallery, the curator's office, and the climate-controlled vault rooms"},
+    {"event": "Noble Investiture and Reception", "venue_kind": "society", "dress": "court formal; house colors earn warmer nods",
+     "weapons": "ceremonial blades only, peace-bonded; everything else is checked at the door",
+     "access": "the great hall, the receiving rooms, and the records wing"},
+    {"event": "Opera Premiere", "venue_kind": "society", "dress": "formal box attire",
+     "weapons": "no weapons in the boxes; the ushers are watchful",
+     "access": "the private boxes, the green room, and the patrons' lounge"},
+    {"event": "Guild Banquet and Summit", "venue_kind": "society", "dress": "guild formal or sharp business attire",
+     "weapons": "tools are allowed for 'demonstrations'; weapons are checked",
+     "access": "the banquet hall, the negotiation rooms, and the strongroom"},
+    {"event": "High Wedding", "venue_kind": "society", "dress": "wedding formal; arrive with a gift",
+     "weapons": "no weapons; both families have brought private guards",
+     "access": "the ceremony, the reception, and the family's private floor"},
+    {"event": "Collectors' Exhibition", "venue_kind": "society", "dress": "upscale collector attire",
+     "weapons": "no weapons; the display cases are warded and watched",
+     "access": "the exhibition floor, the appraisal room, and the back vault"},
+    {"event": "Rite of Induction (a cult's indoctrination ceremony)", "venue_kind": "cult",
+     "dress": "plain initiate's robes handed out at the door; no house colors, no jewelry, faces bared or veiled as the rite demands",
+     "weapons": "all weapons and arcane focuses surrendered at the threshold as a sign of submission (Sleight of Hand to keep one, with real consequences if it is found)",
+     "access": "the congregation hall, the initiates' cells, and -- past the veil -- the inner sanctum"},
+    {"event": "Vigil of the Faithful (a closed devotional service)", "venue_kind": "cult",
+     "dress": "modest worshipper's attire; sponsors must vouch for newcomers",
+     "weapons": "no weapons in the sanctified space; the faithful consider it desecration",
+     "access": "the nave, the side chapels, and the reliquary behind the altar"},
+]
+
+# Venue types matched to each event's venue_kind: (LIKE tags, prefer_high_wealth).
+VENUE_KINDS = {
+    "society": (["hall", "gallery", "manor", "estate", "opera", "theater", "theatre", "club", "museum", "court", "ballroom", "salon"], True),
+    "cult":    (["shrine", "temple", "sanctum", "chapel", "undercroft", "crypt", "catacomb", "cathedral", "tabernacle", "hall"], False),
+}
+
+# Cult ceremonies are about secrets, not silverware -- scout these instead.
+INFIL_TARGET_CULT = [
+    "what the rite actually does to the people it 'elevates'",
+    "the true name or master the cult secretly serves",
+    "the identity of the hooded celebrant leading the rite",
+    "where the cult keeps the initiates who 'ascended' and never came back",
+    "the relic or sacrifice at the heart of the ceremony",
+    "which respectable citizens are quietly sworn members",
+]
+
+# What the crew is actually there for. Items read as a smash-and-grab-by-charm;
+# intel reads as scouting (and several seed a follow-up heist the DM can generate).
+INFIL_TARGET_ITEMS = [
+    "a small jade falcon statuette on open display",
+    "a portrait the host has no honest right to own",
+    "a signet ring the host never takes off",
+    "a sealed ledger in a writing-desk",
+    "an aged bottle from the private cellar",
+    "a relic on loan to the host for the night",
+    "a ceremonial dagger in a warded display case",
+    "a jeweled reliquary kept in the back rooms",
+]
+INFIL_TARGET_INTEL = [
+    "the floor plan and ward layout for an upcoming heist",
+    "the rotation of the house guard and when the vault goes unwatched",
+    "the true identity behind a particular masked guest",
+    "which official on the guest list is taking bribes -- and from whom",
+    "where the host has hidden the real prize",
+    "the date and route of a coming shipment",
+    "who the host is quietly meeting tonight, and why",
 ]
 
 COVER_OPTIONS = [
@@ -291,15 +366,33 @@ def _resolve_roles(mission: dict) -> Dict[str, str]:
     return {"hiring": hiring, "site": site}
 
 
-def _pick_location(needs_map: bool) -> Dict[str, Any]:
-    if needs_map:
+def _pick_event() -> Dict[str, Any]:
+    return random.choice(INFILTRATION_EVENTS)
+
+
+def _pick_location(needs_map: bool, event: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    prefer_hi = False
+    if event and event.get("venue_kind") in VENUE_KINDS:
+        # The occasion decides the venue: a ball wants a hall, a cult rite a shrine.
+        tags, prefer_hi = VENUE_KINDS[event["venue_kind"]]
+    elif needs_map:
         tags = ["archive", "gallery", "vault", "museum", "office", "library", "shrine", "warehouse", "facility"]
     else:
-        tags = ["hall", "market", "forum", "guild", "shrine", "shop", "library", "mall", "park"]
+        tags = ["hall", "gallery", "manor", "estate", "opera", "theater", "theatre", "club", "museum", "court", "ballroom", "guild", "salon"]
+        prefer_hi = True
     where = " OR ".join(["LOWER(name) LIKE %s OR LOWER(type_tag) LIKE %s OR LOWER(description) LIKE %s"] * len(tags))
     params = []
     for tag in tags:
         params.extend([f"%{tag}%", f"%{tag}%", f"%{tag}%"])
+    # Prefer high-wealth venues for society events; fall back if none match.
+    if prefer_hi:
+        hi = _db_rows(
+            f"SELECT district, place_type, name, type_tag, description, wealth_level FROM gazetteer_places "
+            f"WHERE ({where}) AND COALESCE(wealth_level,5) >= 6 ORDER BY RAND() LIMIT 1",
+            tuple(params),
+        )
+        if hi:
+            return hi[0]
     rows = _db_rows(
         f"SELECT district, place_type, name, type_tag, description, wealth_level FROM gazetteer_places WHERE {where} ORDER BY RAND() LIMIT 1",
         tuple(params),
@@ -331,16 +424,80 @@ def _pick_objectives(mission: dict) -> Dict[str, str]:
     return {"primary": primary, "secondary": secondary}
 
 
+def _pick_contact(roles: Dict[str, str]) -> Dict[str, str]:
+    """A NAMED handler from the hiring faction who briefs the crew."""
+    rows = _npcs_for_site(roles.get("hiring", ""), limit=8)
+    # Prefer someone whose role reads like a fixer/handler/liaison.
+    pref = [r for r in rows if any(w in str(r.get("role", "")).lower()
+            for w in ("liaison", "fixer", "handler", "agent", "broker", "spymaster", "quartermaster", "contact"))]
+    pick = (pref or rows or [None])[0]
+    if pick and pick.get("name"):
+        return {"name": pick["name"], "role": pick.get("role") or f"{roles.get('hiring','the faction')} agent"}
+    return {"name": f"a {roles.get('hiring','faction')} fixer", "role": "handler"}
+
+
+def _scenario(mission: dict, roles: Dict[str, str], location: Dict[str, Any], objectives: Dict[str, str], event: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn the abstract objective into a concrete occasion: an event, a venue, a
+    date within the week, a dress/weapon rule, a specific target, and a named
+    contact. This is what makes the briefing a scene instead of a template."""
+    obj = objectives.get("primary", "")
+    if event.get("venue_kind") == "cult":
+        # Cult ceremonies are about uncovering secrets, not lifting silverware.
+        target = random.choice(INFIL_TARGET_CULT)
+        target_kind = "intel"
+    elif any(w in obj for w in ("item", "artifact", "acquire", "recover", "swap", "deliver", "plant")):
+        target = random.choice(INFIL_TARGET_ITEMS)
+        target_kind = "item"
+    else:
+        target = random.choice(INFIL_TARGET_INTEL)
+        target_kind = "intel"
+    nights = random.randint(3, 7)  # within a week of the hire
+    contact = _pick_contact(roles)
+    return {
+        "event": event["event"],
+        "dress": event["dress"],
+        "weapons": event["weapons"],
+        "access": event["access"],
+        "venue": location.get("name", "the venue"),
+        "district": location.get("district", "a high-district"),
+        "target": target,
+        "target_kind": target_kind,
+        "nights": nights,
+        "date_phrase": "tomorrow night" if nights == 1 else f"{nights} nights from tonight",
+        "contact_name": contact["name"],
+        "contact_role": contact["role"],
+        "host_faction": roles.get("site", "the host"),
+        "seeds_heist": target_kind == "intel" and "heist" in target,
+    }
+
+
+def _scenario_briefing_fallback(scenario: Dict[str, Any], roles: Dict[str, str]) -> str:
+    """Dynamic, in-character handler briefing built from the scenario specifics."""
+    sc = scenario
+    looking = ("walk out with " + sc["target"]) if sc["target_kind"] == "item" else ("come back with " + sc["target"])
+    weapons = sc["weapons"][:1].upper() + sc["weapons"][1:] if sc.get("weapons") else ""
+    blend = "blend in with the faithful" if sc.get("target_kind") == "intel" and "rite" in sc.get("event", "").lower() else "mingle and charm"
+    return (
+        f"\"{sc['contact_name']} sets a row of engraved cards on the table. "
+        f"'The {sc['event']} at {sc['venue']}, {sc['district']} -- {sc['date_phrase']}. "
+        f"I've gotten you all in. Dress the part: {sc['dress']}. {weapons}. "
+        f"You {blend}, you {looking}, and you are gone before the last toast. "
+        f"Draw steel or draw eyes and {roles.get('hiring','we')} never sent a soul -- understood?'\""
+    )
+
+
 def _npcs_for_site(site_faction: str, limit: int = 12) -> List[Dict]:
     rows = _db_rows(
-        "SELECT name, faction, role, location, status, data_json FROM npcs "
+        "SELECT name, faction, `rank`, species, role, location, status, "
+        "motivation, quote, secret, oracle_notes, relationships, data_json FROM npcs "
         "WHERE status IN ('alive','injured','undead','doppelganger') "
         "AND faction LIKE %s ORDER BY RAND() LIMIT %s",
         (f"%{site_faction}%", limit),
     )
     if not rows:
         rows = _db_rows(
-            "SELECT name, faction, role, location, status, data_json FROM npcs "
+            "SELECT name, faction, `rank`, species, role, location, status, "
+        "motivation, quote, secret, oracle_notes, relationships, data_json FROM npcs "
             "WHERE status IN ('alive','injured','undead','doppelganger') ORDER BY RAND() LIMIT %s",
             (limit,),
         )
@@ -385,12 +542,25 @@ def _scene_sequence(objective: str, needs_map: bool) -> List[str]:
     return seq
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, tokens: int = 1200) -> str:
     payload = {
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
-        "options": {"temperature": 0.85, "num_predict": tokens},
+        "options": {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -401,7 +571,7 @@ async def _ollama(prompt: str, tokens: int = 1200) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=180.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -420,111 +590,66 @@ def _parse_json(raw: str) -> Optional[dict]:
         return None
 
 
-async def _generate_briefing(mission: dict, roles: Dict[str, str], objectives: Dict[str, str], location: Dict[str, Any], covers: List[Dict[str, Any]]) -> Dict[str, Any]:
-    prompt = f"""Write a D&D social infiltration mission.
+async def _generate_briefing(mission: dict, roles: Dict[str, str], objectives: Dict[str, str], location: Dict[str, Any], covers: List[Dict[str, Any]], scenario: Dict[str, Any]) -> Dict[str, Any]:
+    sc = scenario
+    looking = f"steal {sc['target']}" if sc["target_kind"] == "item" else f"find out {sc['target']}"
+    prompt = f"""Write the briefing scene for a D&D social-infiltration caper. Make it a SCENE, not a summary.
 
-Hiring faction: {roles['hiring']}
-Site faction: {roles['site']}
-Location: {location.get('name')} in {location.get('district')}
-Primary objective: {objectives['primary']}
-Secondary objective: {objectives['secondary']}
-Cover options: {', '.join(c['name'] for c in covers)}
-Mission notes: {(mission.get('body') or mission.get('description') or '')[:400]}
+The occasion: the {sc['event']} at {sc['venue']}, in the {sc['district']} district, {sc['date_phrase']} (within a week of hire).
+Hiring faction: {roles['hiring']}. Their named handler delivering this briefing: {sc['contact_name']} ({sc['contact_role']}).
+Host / mark at the event: {sc['host_faction']}.
+Dress code: {sc['dress']}. Weapon rule: {sc['weapons']}.
+The job: get in under the cover of a guest, {looking}, and slip out before anyone notices.
+Mission notes: {(mission.get('body') or mission.get('description') or '')[:300]}
 
-Tone: roleplay-first. The party gets friendly, plays a part, earns access, extracts what they need, and leaves.
+Tone: roleplay-first heist-prologue. The handler is specific and a little wry.
 
 Return JSON only:
 {{
-  "briefing": "2-3 paragraphs from the hiring contact",
-  "site_description": "2 sentences about the social space",
-  "opening_read_aloud": "2-3 sentences, present tense, sensory — what the party sees, hears, and smells the first moment they enter the venue or social space",
-  "win_condition": "what success means",
+  "contact_speech": "3-5 sentences IN CHARACTER from {sc['contact_name']}, naming the event, the venue, the date, the dress code, the weapon rule, and exactly what to {('take' if sc['target_kind']=='item' else 'learn')}. Direct address to the party.",
+  "briefing": "1 short paragraph of out-of-character context for the DM (who the host is, why this matters, what success unlocks).",
+  "site_description": "2 sentences setting the {sc['event']} at {sc['venue']} -- the look, the crowd, the mood.",
+  "opening_read_aloud": "2-3 sentences, present tense, sensory -- the party arriving at the {sc['event']} in costume, the first thing they see, hear, and smell.",
+  "win_condition": "what success means here",
   "failure_note": "what failure looks like before lockdown",
-  "debrief": "where/how the debrief happens"
+  "debrief": "where/how the debrief happens after"
 }}"""
-    data = _parse_json(await _ollama(prompt))
-    if data:
+    data = None
+    for attempt in range(3):
+        data = _parse_json(await _ollama(prompt))
+        if data and data.get("contact_speech"):
+            break
+        logger.warning(f"[INFILTRATION] LLM returned no usable briefing (attempt {attempt + 1}/3)")
+        await asyncio.sleep(2)
+    if data and data.get("contact_speech"):
+        data.setdefault("briefing", data.get("contact_speech", ""))
         return data
+    # Scenic deterministic fallback -- still a specific, voiced briefing.
+    take_learn = "lift" if sc["target_kind"] == "item" else "uncover"
     return {
-        "briefing": f"{roles['hiring']} needs the party inside {location.get('name')} under a believable cover. Get friendly, get access, complete the objective, and leave before {roles['site']} realizes the story does not add up.",
-        "site_description": location.get("description") or "A public-facing site with private rooms behind a polite social mask.",
-        "opening_read_aloud": f"The entrance to {location.get('name')} opens onto a space that is louder and busier than you expected. {roles['site']} faces are everywhere — and none of them know you yet.",
-        "win_condition": f"Complete: {objectives['primary']}; bonus: {objectives['secondary']}.",
-        "failure_note": "Failure starts as social suspicion before it becomes lockdown.",
-        "debrief": "Debrief depends on alert level and whether the party kept the cover intact.",
+        "contact_speech": _scenario_briefing_fallback(sc, roles),
+        "briefing": f"{roles['hiring']} is sending the party into the {sc['event']} at {sc['venue']} ({sc['district']}) hosted by {sc['host_faction']}, {sc['date_phrase']}. The job is to {take_learn} {sc['target']} under guest cover and leave clean."
+                    + (" The intel sets up a heist the DM can run next." if sc.get("seeds_heist") else ""),
+        "site_description": location.get("description") or f"The {sc['event']} fills {sc['venue']} with light, music, and {sc['host_faction']}'s best-dressed guests; the real business happens in the quiet rooms off the floor.",
+        "opening_read_aloud": f"You step into the {sc['event']} at {sc['venue']} in your borrowed finery. Warm light, layered conversation, the clink of glasses -- and not one face here knows what you actually came for.",
+        "win_condition": f"Leave with {sc['target']} (or solid proof of it) and the cover intact.",
+        "failure_note": "Failure starts as social suspicion -- a sharp question, a doubled guard -- before it becomes lockdown.",
+        "debrief": f"{sc['contact_name']} takes the handoff somewhere quiet once the party is clear of {sc['venue']}.",
     }
-
-
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[INFILTRATE] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[INFILTRATE] A1111 unavailable after 10 attempts")
-    return False
 
 
 async def _generate_map(location: Dict[str, Any], roles: Dict[str, str], out_dir: Path) -> Optional[Path]:
     out = out_dir / "infiltration_map.png"
-    # Infiltration is always a building interior — use town LoRA (buildings are in town maps)
-    lora_name = os.getenv("A1111_MAP_LORA_TOWN", "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_TOWN_TRIGGERS", "detailed, map, village")
-    positive = ", ".join([
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        "social venue with secure objective room, exterior approach, entry desk, public mingling area, staff corridor, host office, service exit",
-        f"location: {location.get('name')} in {location.get('district')}",
-        f"site faction flavor: {roles['site']}",
-        "high fantasy cyberpunk fusion",
-    ])
-    negative = "characters, people, isometric, perspective, watermark, text"
-    payload = {"prompt": positive, "negative_prompt": negative, "width": 1024, "height": 1024, "steps": 20, "cfg_scale": 1.0, "sampler_name": "Euler", "seed": -1}
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    from src.news_feed import a1111_lock
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    _map_context = {"title": location.get("name"), "location": location, "prompt": positive, "kind": "infiltration interior"}
-    images = None
-    for map_attempt in range(1, 11):
-        try:
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("infiltration_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[INFILTRATE] A1111 deferred by resource cop: {decision.reason}")
-                save_vtt_battlemap(out, None, context=_map_context)
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            break
-        except Exception as e:
-            logger.warning(f"[INFILTRATE] Map generation attempt {map_attempt}/10 failed: {e}")
-            if map_attempt < 10:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[INFILTRATE] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-    if images:
-        save_vtt_battlemap(out, images[0], context=_map_context)
-    else:
-        logger.error("[INFILTRATE] Map generation failed after 10 attempts — using deterministic fallback")
-        save_vtt_battlemap(out, None, context=_map_context)
-    return out
-
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": roles.get("hiring", "") or roles.get("site", "")},
+        out,
+        mission_type="infiltration",
+        location_name=location.get("name", ""),
+        district=location.get("district", ""),
+        description=f"{roles.get('site', '')} {location.get('description', '')}",
+        map_type="office",
+    )
 
 def _e(s: Any) -> str:
     import html
@@ -559,6 +684,178 @@ def _map_html(map_path: Optional[Path], out_dir: Path, fc: str, dm: bool) -> str
     return f'<div style="margin:16px 0;"><div style="font-weight:bold;margin-bottom:6px;color:{("#7b1e1e" if dm else fc)};">{title}</div><div style="position:relative;display:inline-block;max-width:100%;"><img src="{rel}" style="max-width:100%;border:3px solid {("#7b1e1e" if dm else fc)};border-radius:8px;" alt="Infiltration Map">{markers}</div></div>'
 
 
+def _approach_checks(strength: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Rogue/face approach beats for infiltration: get in, blend, bypass, get out."""
+    base = 12 + max(0, (int(strength.get("avg_level", 5)) - 3) // 2)
+    return [
+        {"phase": "Cross the perimeter", "skill": "Stealth", "dc": base,
+         "setup": "Pick the gap in patrols and sightlines and slip inside the cordon.",
+         "success": "Inside unseen; the alert track stays at baseline.",
+         "failure": "A patrol clocks movement -- alert +1 and a roaming guard sweeps your entry."},
+        {"phase": "Sell the cover", "skill": "Deception (or Performance)", "dc": base + 1,
+         "setup": "Hold your assumed identity through a checkpoint, badge, or pointed question.",
+         "success": "The cover holds; staff wave you deeper with no second look.",
+         "failure": "The story frays -- suspicion rises, alert +1, and someone remembers your face."},
+        {"phase": "Read the room", "skill": "Insight / Perception", "dc": base,
+         "setup": "Mark the target, the watchers, and the fastest quiet route before acting.",
+         "success": "You spot the mark, the camera, and a side exit the brief missed.",
+         "failure": "You misread the room and step toward the wrong person or a watched door."},
+        {"phase": "Bypass a lock or terminal", "skill": "Thieves' Tools / Sleight of Hand", "dc": base + 1,
+         "setup": "Defeat a locked door, drawer, or access panel between you and the objective.",
+         "success": "Open and re-secured behind you; no trace, no noise.",
+         "failure": "It sticks or pings -- lose time, or a soft alarm puts a guard en route (alert +1)."},
+        {"phase": "Move through the restricted zone", "skill": "Stealth", "dc": base + 2,
+         "setup": "Reach the objective through the most-watched stretch of the site.",
+         "success": "You cross unseen and reach the objective with the scene calm.",
+         "failure": "A near-miss forces a hide or a bluff; alert +1 and the timer tightens."},
+        {"phase": "Exfiltrate clean", "skill": "Stealth / Deception", "dc": base + 1,
+         "setup": "Leave the way you planned -- or improvise out while the cover still holds.",
+         "success": "You are gone before anyone connects the dots; no pursuit.",
+         "failure": "Exit is contested -- a checkpoint, a lockdown, or a witness who can describe you."},
+    ]
+
+
+def _approach_table(beats: List[Dict[str, Any]]) -> str:
+    head = (
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        '<tr>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Phase</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;white-space:nowrap;">Check</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Setup</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">On Success</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">On Failure</th>'
+        '</tr>'
+    )
+    rows = "".join(
+        f'<tr style="border-bottom:1px solid #e0d8c0;">'
+        f'<td style="padding:6px 8px;font-weight:bold;vertical-align:top;">{_e(b["phase"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;white-space:nowrap;">{_e(b["skill"])} DC {b["dc"]}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;">{_e(b["setup"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;color:#2a6a2a;">{_e(b["success"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;color:#7b1e1e;">{_e(b["failure"])}</td>'
+        f'</tr>'
+        for b in beats
+    )
+    return head + rows + "</table>"
+
+
+# Party-support options for the non-rogue crew (2024 / D&D 5.5e accurate).
+INFILTRATION_CREW_SUPPORT = [
+    ("Bard -- Bardic Inspiration & Friends",
+     "Bonus action: give an infiltrator a Bardic Inspiration die (d6/d8/d10/d12 by level) to add to a Deception, Stealth, or Insight check -- usable after the d20 is rolled, before the result is read. Friends (cantrip, Concentration): Advantage on Charisma checks against one creature that isn't hostile -- ideal for sweet-talking a guard -- but when it ends the creature knows magic swayed it and becomes Hostile, so use it on someone you can leave behind."),
+    ("Cleric or Druid -- Guidance",
+     "Guidance (cantrip, Concentration up to 1 min): the touched ally adds 1d4 to one ability check -- spend it on the cover (Deception) at the checkpoint or the read-the-room (Insight/Perception) check."),
+    ("Druid or Ranger -- Pass Without Trace",
+     "2nd-level spell, Concentration up to 1 hour: each chosen creature within 30 ft gains +10 to Dexterity (Stealth) checks and can't be tracked nonmagically -- carry it through the perimeter cross and the restricted zone."),
+    ("Wizard -- Disguise Self / Minor Illusion",
+     "Disguise Self (1st level, up to 1 hour, no Concentration): backs a cover identity -- a uniform, a different face, altered gear; physical inspection or an Investigation check vs your spell save DC reveals it. Minor Illusion (cantrip): throw a sound or a 5-ft image to pull a patrol off a corridor (Investigation vs your spell save DC to disbelieve)."),
+    ("Sorcerer -- Subtle Spell",
+     "Subtle Spell metamagic (1 sorcery point): cast Charm Person (1st, Wis save), Disguise Self, or Suggestion (2nd, Wis save) with no Verbal or Somatic components -- nobody at the checkpoint sees you cast. Suggestion can talk a guard into 'escorting' you exactly where you wanted to go."),
+    ("Rogue, Fighter, or anyone -- Help & cover",
+     "Help action (Assist an Ability Check): if you are proficient with the same skill or tool the lead is using (Stealth, Deception, Sleight of Hand), they gain Advantage on that check before your next turn. Or manufacture a reason to be there -- a delivery, a loud complaint, a 'spilled' crate (Charisma (Deception) or a quick Sleight of Hand) -- to reset a suspicious guard without tripping the alert."),
+]
+
+
+def _crew_support_html(options: List[tuple]) -> str:
+    return "".join(
+        f'<div style="border-left:3px solid #6b3fa0;padding:8px 12px;margin:6px 0;background:#f7f4fc;">'
+        f'<div style="font-weight:bold;color:#5a2d8a;">{_e(who)}</div>'
+        f'<div style="font-size:13px;margin-top:2px;">{_e(text)}</div></div>'
+        for who, text in options
+    )
+
+
+def _crew_jobs(strength: Dict[str, Any], site: str, objective: str, mark: str) -> List[Dict[str, Any]]:
+    """Ocean's-Eleven crew jobs mapped to D&D 5.5e (2024), each a real skill check
+    with multiple skill options and setup/success/failure, woven to THIS mission's
+    site, objective, and mark. DCs scale to party level."""
+    base = 12 + max(0, (int(strength.get("avg_level", 5)) - 3) // 2)
+    s, obj, mk = site or "the site", objective or "the objective", mark or "the mark"
+    return [
+        {"job": "The Mastermind -- the plan", "dc": base,
+         "skills": "Intelligence (Investigation), Wisdom (Insight), or Intelligence (History)",
+         "setup": f"Read {s} and {mk}'s routine, then set the order of operations before anyone moves.",
+         "success": f"The crew gets the timing window and the safest sequence to reach {obj}; the first chosen approach starts with Advantage.",
+         "failure": "The plan has a blind spot -- the DM keeps one surprise (an extra patrol or ward) in reserve.",
+         "signature": "Any class. Turns the Casing answers into the running order and calls the audible when the alert track climbs."},
+        {"job": "The Face / Grifter", "dc": base + 1,
+         "skills": "Charisma (Deception), Charisma (Persuasion), or Charisma (Performance); Disguise Kit",
+         "setup": f"Sell the cover to whoever stands between the crew and {obj} -- a clerk, a guard, or {mk} themselves.",
+         "success": "They wave you through and let slip something useful: a name, a door, a schedule.",
+         "failure": "Suspicion rises (alert +1) and that person remembers your face.",
+         "signature": "Bard, Sorcerer, Warlock, Rogue. Disguise Self (1st); Suggestion (2nd, Wis save) to redirect a guard; Charm Person (1st), who knows once it ends."},
+        {"job": "The Ghost / Inside Man", "dc": base + 1,
+         "skills": "Dexterity (Stealth), Dexterity (Acrobatics), or Strength (Athletics) for a climb",
+         "setup": f"Reach the inside of {s} by the route no one watches and open a way for the crew.",
+         "success": "A door, window, or shaft opens from the inside; the crew skips the front entirely.",
+         "failure": "The route is tighter or more watched than it looked -- lose time, or alert +1.",
+         "signature": "Monk, Rogue, Ranger. Rides Pass Without Trace (+10 Stealth, 30 ft)."},
+        {"job": "The Box-Man / Safecracker", "dc": base + 2,
+         "skills": "Thieves' Tools, Dexterity (Sleight of Hand), or Intelligence (Investigation) to find the catch",
+         "setup": f"Defeat the lock or container guarding {obj}.",
+         "success": "It opens clean and re-secures behind you; no trace left.",
+         "failure": "It sticks or pings -- lose time, or trip a soft alarm (alert +1).",
+         "signature": "Rogue or anyone tool-proficient. Far safer inside a Silence sphere; see the Approach Checks above."},
+        {"job": "The Wardbreaker / 'Hacker'", "dc": base + 2,
+         "skills": "Intelligence (Arcana); Detect Magic or Dispel Magic if prepared",
+         "setup": f"Map and defeat the magical security around {obj}.",
+         "success": "The ward, glyph, or alarm is down or routed around; the path is safe.",
+         "failure": "The ward holds or backlashes -- a magical alarm fires or a glyph triggers.",
+         "signature": "Wizard, Sorcerer, Arcane Trickster Rogue. Detect Magic (1st) to map, Dispel Magic (3rd) to drop a ward, Knock (2nd) when speed beats silence."},
+        {"job": "The Showman / Distraction", "dc": base + 1,
+         "skills": "Charisma (Performance) or Charisma (Deception)",
+         "setup": f"Stage a scene loud enough to pull {s}'s security toward you and away from the real move.",
+         "success": "Security commits to the distraction; the quiet team works unopposed for a round or two.",
+         "failure": "The act is thin -- guards split their attention, or call it in (alert +1).",
+         "signature": "Bard. Minor Illusion (cantrip) or Major Image (3rd: sight, sound, smell); Bardic Inspiration to prop up whoever is on the line."},
+        {"job": "The Eye in the Sky / Coordinator", "dc": base,
+         "skills": "Wisdom (Perception) or Wisdom (Insight)",
+         "setup": f"Watch {s} from cover or afar and feed the crew live information.",
+         "success": "The crew gets a heads-up on the next patrol or change; one ally gains Advantage on their next check.",
+         "failure": "A blind spot -- the crew misses a moving guard and the DM springs it.",
+         "signature": "Any; casters add reach. Message (cantrip) for comms; Find Familiar (1st) to scout and see through its eyes; Clairvoyance (3rd) to watch from outside."},
+        {"job": "The Muscle & Driver / Exfil", "dc": base + 1,
+         "skills": "Strength (Athletics) or Dexterity (Stealth) for a quiet exit",
+         "setup": f"Own the way out of {s} and be ready to move the score and the crew.",
+         "success": "The exit stays open and the getaway is clean; no pursuit.",
+         "failure": "The route closes or pursuit forms -- a chase, or a witness who can name a face.",
+         "signature": "Fighter, Barbarian, Ranger. Help action (Assist) when proficient with the ally's skill or tool."},
+    ]
+
+
+def _crew_jobs_html(jobs: List[Dict[str, Any]]) -> str:
+    cards = ""
+    for j in jobs:
+        cards += (
+            '<div style="border:1px solid #6b3fa0;border-left:5px solid #6b3fa0;border-radius:6px;padding:10px 14px;margin:8px 0;background:#f7f4fc;">'
+            f'<div style="font-weight:bold;color:#5a2d8a;font-size:14px;">{_e(j["job"])}</div>'
+            f'<div style="font-size:12px;color:#444;margin:3px 0;"><strong>Check:</strong> {_e(j["skills"])} <span style="white-space:nowrap;">(DC {j["dc"]})</span></div>'
+            f'<div style="font-size:13px;margin:2px 0;"><strong style="color:#5a4020;">Setup:</strong> {_e(j["setup"])}</div>'
+            f'<div style="font-size:13px;margin:2px 0;"><strong style="color:#2a6a2a;">On Success:</strong> {_e(j["success"])}</div>'
+            f'<div style="font-size:13px;margin:2px 0;"><strong style="color:#9a2a2a;">On Failure:</strong> {_e(j["failure"])}</div>'
+            f'<div style="font-size:12px;color:#555;margin-top:3px;"><strong>Signature:</strong> {_e(j["signature"])}</div>'
+            '</div>'
+        )
+    return cards
+
+
+def _the_play_html(site: str, objective: str, mark: str) -> str:
+    s   = _e(site or "the site")
+    obj = _e(objective or "the objective")
+    mk  = _e(mark or "the mark")
+    return (
+        '<div style="font-size:13px;line-height:1.6;">'
+        f'<p><strong>Act I -- The Case &amp; The Plant.</strong> The crew cases {s} (Investigation, Perception, a planted contact or item) and establishes what {mk} treats as normal. Nothing is taken yet; the job is information and a foothold -- a cover identity inside, a propped door, a bribed schedule.</p>'
+        f'<p><strong>Act II -- The Switch.</strong> Run a loud, visible play (the Showman&#39;s distraction, the Face&#39;s scene, the obvious approach) so {mk}&#39;s security commits to the wrong threat -- while the real move on {obj} happens quietly elsewhere. Name the one <em>tell</em> that blows it (a face {mk} knows, a ward that resets, a guard who counts heads) so the table knows what to protect.</p>'
+        f'<p><strong>Act III -- The Getaway.</strong> Walk out of {s} clean before anyone realizes. The best capers end with {mk} not knowing they were robbed until long after the crew is gone -- bank the win on the exfil, not the grab.</p>'
+        '<div style="border-left:4px solid #b8621a;background:#fff8ee;padding:8px 12px;margin:8px 0;">'
+        f'<strong>The Complication (pick or roll one):</strong> a patrol rotates early; {mk} recognizes a face; a magical ward resets mid-job; a rival crew is working the same mark; or {obj} isn&#39;t where intel said. Every caper has the &quot;oh no&quot; beat -- reward the players who planned a contingency.</div>'
+        '<div style="border-left:4px solid #2a6a2a;background:#f1f8f1;padding:8px 12px;margin:8px 0;">'
+        '<strong>The Twist (optional, high level):</strong> let the players run a plan within the plan. Seeming (5th) puts the whole crew in disguise; Mislead (5th) sends an illusory double through the front while the caster slips out invisibly. The con the audience sees should not be the con that actually works.</div>'
+        '</div>'
+    )
+
+
 def render_infiltration_module(
     mission: dict,
     roles: Dict[str, str],
@@ -573,8 +870,10 @@ def render_infiltration_module(
     needs_map: bool,
     map_path: Optional[Path],
     out_dir: Path,
+    scenario: Optional[Dict[str, Any]] = None,
 ) -> str:
     title = mission.get("title", "Infiltration")
+    scenario = scenario or {}
     fc = _faction_color(roles["hiring"])
     cover_html = "".join(
         f'<div style="padding:8px 10px;margin:6px 0;background:#fafafa;border-left:3px solid {fc};"><strong>{_e(c["name"])}</strong>'
@@ -595,7 +894,24 @@ def render_infiltration_module(
         ("Exit route", "leave clean or under suspicion"),
     ]), fc)
     body = ""
-    body += _card("Briefing", f'<div style="white-space:pre-line;font-style:italic;">{_e(briefing["briefing"])}</div><p>{_e(briefing["site_description"])}</p>', fc)
+    if scenario:
+        _contact_q = briefing.get("contact_speech") or _scenario_briefing_fallback(scenario, roles)
+        body += _card(
+            f"The Job - {scenario.get('contact_name', 'Your Contact')} Briefs the Crew",
+            f'<blockquote style="border-left:4px solid {fc};margin:0 0 10px;padding:6px 14px;font-style:italic;color:#3a2d1a;background:#faf7f0;">{_e(_contact_q)}</blockquote>'
+            + _table([
+                ("Occasion", scenario.get("event", "")),
+                ("Venue", f"{scenario.get('venue', '')}, {scenario.get('district', '')} district"),
+                ("When", f"{scenario.get('date_phrase', '')} (within a week of hire)"),
+                ("Dress code", scenario.get("dress", "")),
+                ("Weapons", scenario.get("weapons", "")),
+                ("Looking for", scenario.get("target", "")),
+                ("Your contact", f"{scenario.get('contact_name', '')} ({scenario.get('contact_role', '')}, {roles['hiring']})"),
+                ("Host / mark", scenario.get("host_faction", "")),
+            ]),
+            fc,
+        )
+    body += _card("Briefing (DM context)", f'<div style="white-space:pre-line;font-style:italic;">{_e(briefing["briefing"])}</div><p>{_e(briefing["site_description"])}</p>', fc)
     body += _card("Live Party Scaling", f'<p>{_e(_party_scaling_note(strength))} Cover pressure, alert severity, and suggested PC roles use this read.</p>', "#3a6898")
     body += _card("Objective", _table([
         ("Primary", objectives["primary"]),
@@ -603,13 +919,23 @@ def render_infiltration_module(
         ("Win condition", briefing["win_condition"]),
         ("Failure before lockdown", briefing["failure_note"]),
     ]), "#7b1e1e")
+    # Ocean's-Eleven caper layer, woven to this mission's actual event / target / mark.
+    _cap_site = scenario.get("venue") or location.get("name", "the site")
+    _cap_obj  = scenario.get("target") or objectives.get("primary", "the objective")
+    _cap_mark = scenario.get("host_faction") or mission.get("opposing_faction") or location.get("district") or "the mark"
+    body += _card("The Play - Run It in Three Acts", _the_play_html(_cap_site, _cap_obj, _cap_mark), "#6b3fa0")
+    body += _card("The Crew - Assign the Jobs (Ocean's-Eleven Style)", _crew_jobs_html(_crew_jobs(strength, _cap_site, _cap_obj, _cap_mark)) + "<p style='font-size:12px;color:#666;margin-top:6px;'>Hand every player a job. Each is a real check with skill options and its own setup/success/failure, scaled to the party and tied to this mark.</p>", "#6b3fa0")
     body += _card("Cover Options", cover_html, "#8a5a1f")
     body += _card("Suggested PC Roles", _table(pc_rows), "#3a6898")
     body += _card("Social Cast", _table(cast_rows), "#555")
     body += _card("Scene Sequence", _table(scene_rows), "#8a5a1f")
+    body += _card("Approach Checks - Get In, Blend, Bypass, Get Out", _approach_table(_approach_checks(strength)) + "<p style='font-size:12px;color:#666;margin-top:6px;'>The infiltration spine: each phase is a skill check with its own setup and success/failure. A failed check usually advances the alert track rather than ending the run.</p>", "#3a6898")
+    body += _card("Crew Support - How the Rest of the Party Helps", _crew_support_html(INFILTRATION_CREW_SUPPORT) + "<p style='font-size:12px;color:#666;margin-top:6px;'>2024-rules ways non-face/non-rogue members buy advantage, cover, or a quiet way past -- without burning the alert track.</p>", "#6b3fa0")
     body += _card("Alert Track", _table(alert_rows) + f"<h3>Consequences</h3><ul>{consequences}</ul>", "#7b1e1e")
     body += map_section
     body += _card("Debrief", f'<p>{_e(briefing["debrief"])}</p><p><strong>Alert result:</strong> <select><option>Clear</option><option>Curious</option><option>Suspicious</option><option>Searching</option><option>Lockdown</option></select></p><p><strong>Cover maintained:</strong> <input type="checkbox"></p><textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Debrief notes..."></textarea>', "#2a6a2a")
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, roles["hiring"])
 
 
@@ -642,33 +968,50 @@ async def build_infiltration_module(mission: dict, out_dir: Optional[Path] = Non
     strength = _party_strength()
     roles = _resolve_roles(mission)
     objectives = _pick_objectives(mission)
+    event = _pick_event()
     needs_map = _needs_map(mission, objectives["primary"])
-    location = _pick_location(needs_map)
+    location = _pick_location(needs_map, event)
     covers = _cover_options(roles)
     cast = _social_cast(roles["site"])
     scenes = _scene_sequence(objectives["primary"], needs_map)
     pc_roles = _suggest_pc_roles(strength)
+    scenario = _scenario(mission, roles, location, objectives, event)
 
-    logger.info(f"[INFILTRATION] Building {title!r} | hiring={roles['hiring']} site={roles['site']} | map={needs_map}")
+    # Record this scout into the recon repository so follow-up heist/assassination
+    # jobs can build on it. Outcome derives from mission status; an NPC party
+    # resolving the mission later upgrades it to success/failure (by mission_id).
+    try:
+        from src.db_api import record_recon_dossier
+        _st = str(mission.get("status") or "").lower()
+        _out = "success" if _st == "completed" else "failure" if _st == "failed" else "scouted"
+        record_recon_dossier(
+            mission_id=mission.get("id"), party_name=mission.get("player_claimer") or "",
+            event_name=scenario["event"], venue=scenario["venue"], district=scenario["district"],
+            host_faction=roles.get("site", ""), hiring_faction=roles.get("hiring", ""),
+            target=scenario["target"], target_kind=scenario["target_kind"], outcome=_out,
+            dossier=scenario,
+        )
+    except Exception as _recon_err:
+        logger.debug(f"[INFILTRATION] recon record skipped: {_recon_err}")
 
-    briefing = await _generate_briefing(mission, roles, objectives, location, covers)
+    logger.info(f"[INFILTRATION] Building {title!r} | hiring={roles['hiring']} site={roles['site']} | event={scenario['event']} | target={scenario['target']!r}")
+
+    briefing = await _generate_briefing(mission, roles, objectives, location, covers, scenario)
 
     map_path = None
     if needs_map and str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_map(location, roles, out_dir)
-        else:
-            logger.warning("[INFILTRATION] A1111 not available - skipping map")
+        map_path = await _generate_map(location, roles, out_dir)
 
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="infiltration")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Infiltration Map")
     module_html = render_infiltration_module(
         mission, roles, objectives, location, briefing, covers, cast, scenes,
-        pc_roles, strength, needs_map, map_path, out_dir,
+        pc_roles, strength, needs_map, map_path, out_dir, scenario,
     )
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_infiltration_session(
@@ -742,8 +1085,8 @@ async def build_infiltration_module(mission: dict, out_dir: Optional[Path] = Non
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="INFILTRATION")
     except Exception as e:
         logger.warning(f"[INFILTRATION] Could not write module_slug: {e}")
 

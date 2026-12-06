@@ -109,6 +109,14 @@ def _save_bounty(bounty: Dict) -> int:
             "status": "active" if not bounty.get("resolved") else "expired",
             "created_at": datetime.now(),
         }
+        if bounty.get("body"):
+            insert_data["body"] = bounty["body"]
+        if bounty.get("issuer"):
+            insert_data["issuer"] = bounty["issuer"]
+        if bounty.get("proxy_faction"):
+            insert_data["proxy_faction"] = bounty["proxy_faction"]
+        if bounty.get("expires_at"):
+            insert_data["expires_at"] = bounty["expires_at"]
         if bounty.get("claimed_by"):
             insert_data["claimed_by"] = bounty["claimed_by"]
         
@@ -265,6 +273,7 @@ RULES:
         
         # Save to database
         bounty_id = _save_bounty(bounty_data)
+        bounty_data["id"] = bounty_id
         bounty_data["db_id"] = bounty_id
         
         return bounty_data

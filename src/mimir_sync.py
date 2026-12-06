@@ -31,12 +31,18 @@ from datetime import datetime
 from typing import Any, Optional
 
 from src.log import logger
-from src.db_api import raw_query, raw_execute
+from src.db_api import raw_query, raw_execute, get_npc_history, get_revealed_secrets
 from src.mimir_client import get_mimir
 
 SYNC_INTERVAL = int(os.getenv("MIMIR_SYNC_INTERVAL", "900"))   # seconds, default 15 min
 MIMIR_PULL_NPC_SLEEP = float(os.getenv("MIMIR_PULL_NPC_SLEEP", "0.10"))
 MIMIR_PULL_PROGRESS_EVERY = int(os.getenv("MIMIR_PULL_PROGRESS_EVERY", "100"))
+
+# One sync_npc() per NPC at a time: a new NPC fires several change hooks within
+# seconds, and two overlapping pushes each created a Mimir character.
+_npc_sync_locks: dict[int, asyncio.Lock] = {}
+# Mimir NPCs already reported as duplicates of a mapped MySQL NPC (warn once).
+_reported_dup_mimir_ids: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -303,13 +309,20 @@ def _build_npc_notes(b: _NPCBridge, dj: dict) -> str:
     # Narrative fields
     for label, key in [
         ("Motivation", "motivation"),
-        ("History",    "history"),
         ("Notes",      "notes"),
         ("Oracle notes", "oracle_notes"),
     ]:
         val = dj.get(key, "")
         if val:
             lines.append(f"\n## {label}\n{val}")
+
+    # History — now lives in npc_history table
+    if b.bot_id:
+        hist_rows = get_npc_history(b.bot_id, limit=30)
+        if hist_rows:
+            lines.append("\n## History")
+            for hr in hist_rows:
+                lines.append(f"- {hr['body']}")
 
     # Relationships
     rels = dj.get("relationships", {})
@@ -322,14 +335,14 @@ def _build_npc_notes(b: _NPCBridge, dj: dict) -> str:
             for r in rels[:10]:
                 lines.append(f"- {r}")
 
-    # Secrets
+    # Secrets — revealed list now in npc_revealed_secrets table
     secret = dj.get("secret", "") or ""
-    revealed = dj.get("revealed_secrets", []) or []
+    revealed = get_revealed_secrets(b.bot_id) if b.bot_id else []
     if secret or revealed:
         lines.append("\n## Secrets")
         if secret:
             lines.append(f"*Hidden:* {secret}")
-        for s in (revealed if isinstance(revealed, list) else []):
+        for s in revealed:
             lines.append(f"- {s}")
 
     return "\n".join(lines)
@@ -1054,9 +1067,39 @@ def _is_weapon_or_armor_replaced(name: str) -> bool:
     return False
 
 
+def _db_gear_candidates(slot: str, class_tags: list[str], level: int,
+                         weapon_style: str = "any", n: int = 8) -> list[str]:
+    """
+    Pull n candidates from epic_gear_pool ordered by best fit first, randomised within tier.
+    weapon_style only applies when slot='weapon'.
+    """
+    try:
+        from src.db_api import raw_query
+        tags_clause = " OR ".join(["class_tags = %s"] * len(class_tags))
+        style_clause = ""
+        style_params: tuple = ()
+        if slot == "weapon" and weapon_style != "any":
+            style_clause = "AND (weapon_style = %s OR weapon_style = 'any')"
+            style_params = (weapon_style,)
+        rows = raw_query(
+            f"""SELECT name FROM epic_gear_pool
+                WHERE slot = %s AND ({tags_clause}) AND min_level <= %s
+                  AND enabled = 1 {style_clause}
+                ORDER BY
+                  CASE WHEN class_tags != 'any' THEN 0 ELSE 1 END,
+                  RAND()
+                LIMIT %s""",
+            (slot, *class_tags, level, *style_params, n),
+        ) or []
+        return [r["name"] for r in rows]
+    except Exception:
+        return []
+
+
 async def _infer_epic_npc_gear(bridge: _NPCBridge, base_gear: list) -> tuple[list, int, list[str]]:
     """
-    Add catalog-backed epic equipment and derive a display AC modifier.
+    Assign stat-appropriate epic gear from the epic_gear_pool DB table.
+    One item per slot. Weapon style driven by STR vs DEX.
     Returns (gear_to_add, target_ac, missing_catalog_names).
     """
     level = int(bridge.level or 1)
@@ -1064,51 +1107,74 @@ async def _infer_epic_npc_gear(bridge: _NPCBridge, base_gear: list) -> tuple[lis
         return [], int(bridge.ac or 0), []
 
     cls = bridge.dnd_class or ""
+    cls_low = cls.lower()
     martial = _is_martial_class(cls)
     existing = {_item_norm(name) for name, _ in (base_gear or [])}
     missing: list[str] = []
     resolved: list = []
 
-    async def add_slot(candidates: list[str]) -> None:
+    # Class tag priority — most specific first, 'any' always included
+    if "paladin" in cls_low:
+        class_tags = ["paladin", "martial", "any"]
+    elif "ranger" in cls_low:
+        class_tags = ["ranger", "martial", "any"]
+    elif "barbarian" in cls_low:
+        class_tags = ["martial", "any"]
+    elif martial:
+        class_tags = ["martial", "any"]
+    else:
+        class_tags = ["caster", "any"]
+
+    # Weapon style from actual stats — STR vs DEX
+    scores = bridge.ability_scores or []
+    str_score = scores[0] if len(scores) > 0 else 10
+    dex_score = scores[1] if len(scores) > 1 else 10
+    weapon_style = "finesse" if dex_score > str_score else "strength"
+
+    async def add_slot(slot: str, fallbacks: list[str] | None = None,
+                       style: str = "any") -> bool:
+        candidates = _db_gear_candidates(slot, class_tags, level, weapon_style=style)
+        if not candidates and fallbacks:
+            candidates = fallbacks
+        if not candidates:
+            return False
         item = await _catalog_resolve_real_item(candidates)
         if not item:
             missing.append(candidates[0])
-            return
+            return False
         key = _item_norm(item)
         if key not in existing:
             existing.add(key)
             resolved.append((item, 1))
+        return True
 
     if martial:
-        await add_slot(["Vorpal Longsword", "Longsword of Sharpness", "+3 Longsword"])
-        await add_slot(["Defender Longsword", "Defender", "+3 Longsword"])
-        await add_slot(["Armor, +3", "+3 Plate Armor", "Plate Armor +3"])
-        await add_slot(["Shield, +3", "+3 Shield", "Shield +3"])
-        await add_slot(["Ring of Protection"])
-        await add_slot(["Cloak of Protection"])
-        await add_slot(["Ioun Stone, Protection", "Ioun Stone of Protection"])
+        # One weapon (stat-appropriate style), one armor, one shield, two wondrous
+        await add_slot("weapon",  ["Sword of Sharpness", "Flame Tongue"], style=weapon_style)
+        await add_slot("armor",   ["Armor, +3", "Dwarven Plate", "Dragon Scale Mail"])
+        await add_slot("shield",  ["Shield, +3", "Sentinel Shield"])
+        await add_slot("wondrous", ["Belt of Giant Strength (Hill)", "Ring of Protection"])
+        await add_slot("wondrous", ["Cloak of Protection", "Cloak of Displacement",
+                                    "Ioun Stone, Protection"])
         target_ac = 29 if level >= 17 else 25
     else:
+        # Caster: focus, defensive layer, two wondrous
         focus = _spellcasting_focus_for_class(cls)
         if focus:
-            await add_slot([
+            await add_slot("focus", [
                 focus.replace("+1 ", "+3 ", 1),
                 focus.replace("+1 ", "+2 ", 1),
                 focus,
             ])
         else:
-            await add_slot(["Staff of Power", "Staff of the Magi", "Rod of Absorption"])
-        await add_slot(["Robe of the Archmagi", "Bracers of Defense", "Cloak of Protection"])
-        await add_slot(["Ring of Protection"])
-        await add_slot(["Ioun Stone, Protection", "Ioun Stone of Protection"])
+            await add_slot("focus", ["Staff of Power", "Staff of the Magi",
+                                     "Rod of Absorption"])
+        await add_slot("wondrous", ["Robe of the Archmagi", "Bracers of Defense",
+                                    "Cloak of Protection"])
+        await add_slot("wondrous", ["Ring of Protection", "Amulet of Health"])
+        await add_slot("wondrous", ["Ioun Stone, Protection", "Gem of Seeing",
+                                    "Helm of Telepathy"])
         target_ac = 24 if level >= 17 else 21
-
-    # Epic-but-flavorful wondrous kit. Resolve through Mimir before adding.
-    if level >= 17:
-        await add_slot(["Cloak of Invisibility", "Scarab of Protection"])
-        await add_slot(["Horn of Valhalla, Iron", "Horn of Valhalla"])
-    else:
-        await add_slot(["Helm of Brilliance", "Gem of Seeing"])
 
     return resolved, max(int(bridge.ac or 0), target_ac), missing
 
@@ -1214,12 +1280,13 @@ def _mimir_doc_to_faction_patch(doc: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def _build_world_overview() -> str:
-    """World overview from city_gazetteer.json (read-only file source, still valid)."""
+    """World overview from MySQL gazetteer table."""
     try:
-        from pathlib import Path
-        gz_path = Path(__file__).resolve().parents[1] / "campaign_docs/city_gazetteer.json"
-        if gz_path.exists():
-            gz = json.loads(gz_path.read_text(encoding="utf-8"))
+        from src.db_api import raw_query as _rq
+        rows = _rq("SELECT content_json FROM gazetteer LIMIT 1") or []
+        if rows and rows[0].get("content_json"):
+            cj = rows[0]["content_json"]
+            gz = json.loads(cj) if isinstance(cj, str) else cj
             city = gz.get("city", {})
             districts = list(gz.get("districts", {}).items())
         else:
@@ -1542,6 +1609,11 @@ class MimirSyncEngine:
 
     async def sync_npc(self, npc_id: int) -> bool:
         """Sync one NPC. Returns True if pushed. No-op if unavailable/unchanged."""
+        lock = _npc_sync_locks.setdefault(int(npc_id), asyncio.Lock())
+        async with lock:
+            return await self._sync_npc(npc_id)
+
+    async def _sync_npc(self, npc_id: int) -> bool:
         mimir = get_mimir()
         if not mimir.available:
             return False
@@ -1555,14 +1627,17 @@ class MimirSyncEngine:
         if bridge.status in ("dead",):
             return False
 
-        # Extract data_json for notes doc — needed before bridge (bridge already parsed it,
-        # but we need the raw dict to pass to _build_npc_notes)
+        # Extract data_json for notes doc — real columns take precedence for promoted fields
         dj: dict = {}
         if row.get("data_json"):
             try:
                 dj = row["data_json"] if isinstance(row["data_json"], dict) else json.loads(row["data_json"])
             except Exception:
                 pass
+        # Overlay real columns so Mimir gets the authoritative values
+        for _col in ("rank", "motivation", "quote", "oracle_notes", "secret", "relationships"):
+            if row.get(_col):
+                dj[_col] = row[_col]
 
         sync_row = _get_sync_row("npc", str(npc_id))
         hash_now = _npc_sync_hash(bridge)
@@ -1583,6 +1658,9 @@ class MimirSyncEngine:
                 "UPDATE npcs SET data_json = JSON_SET(IFNULL(data_json, '{}'), '$.mimir_id', %s) WHERE id=%s",
                 (mimir_id, npc_id),
             )
+            # Map it now (empty hash → the rest is retried next cycle) so a
+            # failure below can't leave an unmapped Mimir copy behind.
+            _upsert_sync("npc", str(npc_id), mimir_id, "")
 
         # Apply all editable fields: stats, race, role, location, faction
         edit_params = _bridge_to_mimir_edit(bridge)
@@ -1726,6 +1804,24 @@ class MimirSyncEngine:
                     continue
                 # New NPC — exists in Mimir but not in MySQL
                 ins = _mimir_char_to_npc_insert(char)
+                same_name = raw_query("SELECT id FROM npcs WHERE name=%s", (ins["name"],))
+                if same_name:
+                    # npcs.name is unique, so this is a bot NPC whose mapping
+                    # was never written (link it) or a second Mimir copy of a
+                    # mapped one (leave it for the DM to delete in Mimir).
+                    npc_id = same_name[0]["id"]
+                    mapped = (_get_sync_row("npc", str(npc_id)) or {}).get("mimir_id")
+                    if not mapped:
+                        _upsert_sync("npc", str(npc_id), char_id, "")
+                        count += 1
+                        logger.info(f"[MIMIR_SYNC] ← Linked Mimir NPC {ins['name']!r} to existing id={npc_id}")
+                    elif char_id not in _reported_dup_mimir_ids:
+                        _reported_dup_mimir_ids.add(char_id)
+                        logger.warning(
+                            f"[MIMIR_SYNC] Duplicate NPC in Mimir: {ins['name']!r} ({char_id}) — "
+                            f"id={npc_id} is already mapped to {mapped}; delete the extra copy in Mimir"
+                        )
+                    continue
                 try:
                     raw_execute(
                         "INSERT INTO npcs (name, faction, status, role, location, data_json) "

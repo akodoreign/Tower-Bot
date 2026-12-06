@@ -47,6 +47,12 @@ _FACTION_EVENTS = {
         ("Surplus Clearance Sale",       "🏷️",  "Overstock moved through Crimson Alley. First come, first priced."),
         ("Black Ledger Review",          "📒", "Internal review of the season's acquisition records. Closed doors. Two agents did not return from the last one."),
     ],
+    "Iron Fang Syndicate": [
+        ("Protection Rounds",            "💰", "Sera Voss's collectors make their rounds through the lower Markets. Tribute is no longer optional. Receipts not provided."),
+        ("TowerBay Position Call",       "📈", "The Syndicate moves on a block of auction lots. Prices do what Voss needs them to. Ask no questions about the volume."),
+        ("Debtors' Reckoning",           "💸", "Outstanding loans come due across Crimson Alley. The vig has changed, and so has the collateral."),
+        ("Turf Line Notice",             "🪙", "The Syndicate marks new ground taken from the orthodox Consortium. Old Iron Fang signage is being painted over."),
+    ],
     "Argent Blades": [
         ("Season Rankings Ceremony",     "🏆", "Official ranking updates announced at the Arena. Fame points re-calibrated. Some names move up. Some don't."),
         ("Open Challenge Night",         "⚔️",  "Any ranked adventurer may challenge a Blade above their standing. Three bouts. No rules against spectators."),

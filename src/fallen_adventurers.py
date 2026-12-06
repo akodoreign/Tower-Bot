@@ -11,7 +11,6 @@ Tracks last firing year via global_state key 'fallen_day_year'.
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime
 from typing import Optional
@@ -66,7 +65,7 @@ def _get_fallen(since_year: Optional[int] = None) -> list[dict]:
     try:
         if since_year:
             rows = raw_query(
-                "SELECT name, faction, role, deceased_at, data_json "
+                "SELECT name, faction, role, deceased_at, death_cause "
                 "FROM npcs WHERE status = 'dead' AND "
                 "(deceased_at IS NULL OR YEAR(deceased_at) >= %s) "
                 "ORDER BY deceased_at ASC",
@@ -74,25 +73,19 @@ def _get_fallen(since_year: Optional[int] = None) -> list[dict]:
             ) or []
         else:
             rows = raw_query(
-                "SELECT name, faction, role, deceased_at, data_json "
+                "SELECT name, faction, role, deceased_at, death_cause "
                 "FROM npcs WHERE status = 'dead' "
                 "ORDER BY deceased_at ASC"
             ) or []
 
         result = []
         for r in rows:
-            dj = {}
-            if r.get("data_json"):
-                try:
-                    dj = json.loads(r["data_json"])
-                except Exception:
-                    pass
             result.append({
                 "name":        r["name"],
                 "faction":     r.get("faction") or "Independent",
                 "role":        (r.get("role") or "").split(".")[0].strip()[:80],
                 "deceased_at": r.get("deceased_at"),
-                "cause":       dj.get("death_cause") or dj.get("cause_of_death") or "",
+                "cause":       r.get("death_cause") or "",
             })
         return result
     except Exception as e:

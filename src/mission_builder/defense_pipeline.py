@@ -25,7 +25,6 @@ from __future__ import annotations
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -33,17 +32,20 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List, Any
 
-import httpx
 
 from src.log import logger
 from src.mission_builder.html_renderer import _faction_color, _CSS, _page
-from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_strength
+from src.mission_builder.cr_scaling import (
+    mission_cr,
+    difficulty_band,
+    mission_difficulty,
+    party_strength as _party_strength,
+)
 from src.mission_builder.monster_roster import faction_role_monsters, mission_enemy_entry
 
 OUTPUT_BASE  = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL    = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 # ---------------------------------------------------------------------------
 # Mission type detection
@@ -231,8 +233,15 @@ TIER_SCALES = {
     "legend":   {"morale_mult": 2.0, "grunt_bonus": 6,  "wave_count": 4},
 }
 
-def _tier_scale(tier: str) -> Dict:
-    return TIER_SCALES.get((tier or "standard").lower(), TIER_SCALES["standard"])
+def _tier_scale(mission: dict) -> Dict:
+    """Scale row for this mission, chosen by numeric difficulty.
+
+    Keyed off difficulty_band(), NOT the raw tier string: live tiers are
+    'high-stakes', 'divine', 'rift', 'tower', 'inter-guild' and friends, none of
+    which are rows here, so a tier lookup fell through to 'standard' and every
+    defense module was built at difficulty 5 no matter what the board posted.
+    """
+    return TIER_SCALES.get(difficulty_band(mission), TIER_SCALES["standard"])
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +265,7 @@ FORCE_MODIFIERS = [
 
 def _normalize_force_modifier_key(value: Any) -> str:
     text = str(value or "").strip().lower()
-    text = text.replace("â€”", "-").replace("—", "-").replace("–", "-")
+    text = text.replace("—", "-").replace("—", "-").replace("–", "-")
     text = re.sub(r"\s*-\s*", " - ", text)
     text = re.sub(r"\s+", " ", text)
     return text
@@ -340,6 +349,19 @@ def _force_modifier_totals(modifiers_applied: List[str]) -> Dict[str, Any]:
 # Ollama helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "") -> str:
     """Call Ollama via the shared queue with up to 10 retries and backoff."""
     from src.ollama_queue import call_ollama
@@ -353,7 +375,7 @@ async def _ollama(prompt: str, system: str = "") -> str:
         "messages": messages,
         "stream":   False,
         "think":    False,
-        "options":  {"temperature": 0.8, "num_predict": 1200},
+        "options":  {"temperature": 0.8, "num_predict": 1200, "num_ctx": _fit_ctx(system + prompt, 1200)},
     }
 
     max_attempts = 10
@@ -448,7 +470,7 @@ Return JSON only:
             "location_desc":      f"A defensible position at {location}.",
             "threat_summary":     f"The {opposing} are coming in force.",
             "prep_window":        "Hours to days — unknown.",
-            "arrival_read_aloud": f"{location} is already in motion when the party arrives. Defenders move with the purposeful speed of people who know they are running out of time. Someone points to the weakest wall and says nothing else.",
+            "arrival_read_aloud": (lambda: __import__('src.mission_builder.read_aloud_library', fromlist=['scene_read_aloud']).scene_read_aloud("s1", mission_type="defense", contact="the defender", location=location))(),
         }
     return data
 
@@ -581,6 +603,8 @@ async def _generate_waves(
 
     prompt = f"""Write {wave_count} attack waves for a D&D defense mission module.
 
+Contract difficulty: {mission_difficulty(mission)}/10 ({difficulty_band(mission)}) — write the
+pressure to match; a high number means a disciplined, committed, costly assault.
 Attacker: {opposing} — {profile['tactics']}
 Army type: {army['label']} — {army['description']}
 Grunt type: {army['grunt_label']} (CR {army['grunt_cr']})
@@ -652,13 +676,28 @@ def _defense_enemy_type(army: Dict, profile: Dict) -> str:
     return "humanoid"
 
 
-def _defense_mimir_enemies(waves: List[Dict], army: Dict, profile: Dict) -> List[Dict]:
-    """Build defense-specific Mimir enemy entries from generated wave data."""
+def _defense_mimir_enemies(
+    waves: List[Dict],
+    army: Dict,
+    profile: Dict,
+    target_cr: int = 9,
+) -> List[Dict]:
+    """Build defense-specific Mimir enemy entries from generated wave data.
+
+    Ranks are picked relative to the mission's own encounter CR rather than at
+    fixed caps. The offsets below reproduce what the old hardcoded 3/6/8 caps
+    meant at a baseline standard mission (mission_cr 9) -- grunts well under the
+    party, lieutenants mid, commander near parity -- so a harder contract now
+    fields harder troops instead of the same CR 3 fodder.
+    """
     creature_type = _defense_enemy_type(army, profile)
     enemies: dict[tuple[str, str], Dict] = {}
-    db_grunt = (faction_role_monsters(["enforcer", "thug", "zealot", "scout"], count=1, cr_max=3) or [None])[0]
-    db_lt = (faction_role_monsters(["lieutenant", "priest", "mage", "duelist"], count=1, cr_max=6) or [None])[0]
-    db_commander = (faction_role_monsters(["captain", "champion", "quartermaster"], count=1, cr_max=8) or [None])[0]
+    grunt_cr_cap = max(1, target_cr - 6)
+    lt_cr_cap    = max(2, target_cr - 3)
+    cmd_cr_cap   = max(3, target_cr - 1)
+    db_grunt = (faction_role_monsters(["enforcer", "thug", "zealot", "scout"], count=1, cr_max=grunt_cr_cap, target_cr=grunt_cr_cap) or [None])[0]
+    db_lt = (faction_role_monsters(["lieutenant", "priest", "mage", "duelist"], count=1, cr_max=lt_cr_cap, target_cr=lt_cr_cap) or [None])[0]
+    db_commander = (faction_role_monsters(["captain", "champion", "quartermaster"], count=1, cr_max=cmd_cr_cap, target_cr=cmd_cr_cap) or [None])[0]
 
     def add_enemy(name: str, cr: str, count: int, note: str, db_monster: Dict | None = None) -> None:
         if count <= 0:
@@ -734,168 +773,22 @@ No JSON — just the speech text."""
 # A1111 map
 # ---------------------------------------------------------------------------
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[DEFENSE] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[DEFENSE] A1111 unavailable after 10 attempts")
-    return False
-
-
-_LOCATION_MAP_STYLE: Dict[str, str] = {
-    # Outdoor / street
-    "gate":          "Town Exterior Table Map, fortified gatehouse, portcullis visible, flanking guard towers, cobblestone approach road",
-    "outpost":       "Town Exterior Table Map, fortified outpost building, guard post at corners, open approach with chokepoint alley",
-    "checkpoint":    "Town Exterior Table Map, enforcement checkpoint across road, bollards, inspection lanes, guard posts flanking",
-    "street":        "Town Exterior Table Map, wide road with buildings flanking, alley side routes, market stall cover, lamp posts",
-    "plaza":         "Town Exterior Table Map, open central space, radiating approach paths, monument at center, perimeter buildings",
-    "dock":          "Town Exterior Table Map, canal edge, moored boats, warehouse loading bays, narrow gangway chokepoints, water on one side",
-    "alley":         "Town Exterior Table Map, narrow winding passage, dumpster cover, fire escapes, dead-end alcoves, single entry",
-    "market":        "Town Exterior Table Map, dense stall rows, narrow lanes between vendors, open central square, supply crates as cover",
-    # Interior
-    "vault":         "Interior Table Map, heavy vault door at entry, narrow access corridor, security alcoves, reinforced walls",
-    "safehouse":     "Interior Table Map, cramped rooms, multiple entry points, hidden trapdoor, barricaded windows",
-    "kitchen":       "Interior Table Map, open cooking area, multiple exits, supply storage, counter cover positions",
-    "hall":          "Interior Table Map, large open hall, support columns for cover, multiple doorways to control",
-    "sanctum":       "Interior Table Map, ritual chamber layout, tiered floor sections, arcane apparatus, single narrow entry",
-    "archive":       "Interior Table Map, tall shelving rows, narrow reading aisles, single main entrance, archive alcoves",
-    "annex":         "Interior Table Map, connected rooms, corridor chokepoints, locked side rooms, reinforced entry",
-    "relay":         "Interior Table Map, central arcane apparatus, control stations, tight corridors, one main access point",
-    "depot":         "Interior Table Map, large storage crates as cover, loading dock entry, support columns, staging area",
-    "billet":        "Interior Table Map, bunk room layout, weapon racks, single corridor entry, mess area",
-}
-
-def _location_map_style(location: str) -> str:
-    loc_low = location.lower()
-    for key, style in _LOCATION_MAP_STYLE.items():
-        if key in loc_low:
-            return style
-    # Default — outdoor street scene
-    return "Town Exterior Table Map, urban approach road, buildings flanking, alley side routes, clear chokepoint at center"
-
-
 async def _generate_defense_map(
     location: str,
     faction: str,
     defenses: Dict,
     out_dir: Path,
 ) -> Optional[Path]:
-    """One highly-defensible tactical map informed by the actual location and generated defenses."""
+    """Select one defensible tactical map from the battle map library."""
     out = out_dir / "defense_map.png"
-    import re
-    # Location-specific map base
-    map_style = _location_map_style(location)
-    # Strip SD1.5 LoRA prefix tokens (meaningless to Flux)
-    map_style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', map_style, count=1, flags=re.IGNORECASE).strip(', ')
-    is_dungeon = "dungeon" in map_style.lower()
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-
-    # Faction visual tint
-    faction_tint = {
-        "Wardens of Ash":   "grey stone walls, ash sigil markings on posts, utilitarian military fortification",
-        "Tower Authority":  "official enforcement colours, regulation signage, structured checkpoint aesthetic",
-        "Patchwork Saints": "improvised mismatched barricades, community painted symbols, salvaged materials",
-        "Wizards Tower":    "arcane ward glyphs on walls, magical barrier nodes, glowing runic reinforcements",
-        "Argent Blades":    "mercenary banner colours, professional barricade lines, weapon rack visible",
-        "Iron Fang Consortium": "industrial reinforcement, iron-braced doors, consortium markings",
-        "Obsidian Lotus":   "subtle concealed entry points, shadow-friendly recesses, minimal signage",
-        "Glass Sigil":      "elegant facade, wealth-district materials, hidden reinforcements behind decor",
-        "Serpent Choir":    "cult symbols etched into barriers, ritual markings at entry points",
-        "Patchwork Saints": "community-built defenses, mismatched but sturdy, people's fortress aesthetic",
-    }.get(faction, "neutral stone and timber fortification")
-
-    # Pull existing features from the generated defenses
-    features = defenses.get("existing_features", [])
-    feature_tokens = ", ".join(f[:50] for f in features[:3])
-
-    # Pull upgrade names as visual elements that may be visible on the map
-    upgrades = defenses.get("upgrades", [])
-    upgrade_tokens = ", ".join(
-        u.get("name", "")[:40] for u in upgrades[:4] if u.get("name")
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": faction},
+        out,
+        mission_type="defense",
+        location_name=location,
+        description=" ".join(str(v) for v in defenses.values())[:500],
     )
-
-    positive = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        map_style,
-        "highly defensible tactical position",
-        feature_tokens,
-        upgrade_tokens,
-        "barricade positions, channeling chokepoints, arrow slit positions, flanking guard posts",
-        faction_tint,
-        "high fantasy cyberpunk fusion, wealth-stratified technology",
-    ]))
-
-    negative = "characters, people, isometric, perspective, watermark, text"
-
-    payload = {
-        "prompt":          positive,
-        "negative_prompt": negative,
-        "width":           1024,
-        "height":          1024,
-        "steps":           20,
-        "cfg_scale":       1.0,
-        "sampler_name":    "Euler",
-        "seed":            -1,
-    }
-
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    max_map_attempts = 10
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            from src.news_feed import a1111_lock
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("defense_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[DEFENSE] A1111 deferred by resource cop: {decision.reason}")
-                from src.mission_builder.vtt_renderer import save_vtt_battlemap
-                save_vtt_battlemap(out, None, context={"title": location, "location": location, "prompt": positive, "kind": "defense fort checkpoint"})
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(out, images[0], context={"title": location, "location": location, "prompt": positive, "kind": "defense fort checkpoint"})
-            logger.info(f"[DEFENSE] Map saved: {out.name}")
-            return out
-        except Exception as e:
-            logger.warning(f"[DEFENSE] Map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[DEFENSE] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-
-    # All attempts exhausted — fall back to deterministic
-    logger.error("[DEFENSE] Map generation failed after 10 attempts — using deterministic fallback")
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    save_vtt_battlemap(out, None, context={"title": location, "location": location, "prompt": positive, "kind": "defense fort checkpoint"})
-    logger.info(f"[DEFENSE] Deterministic VTT map saved: {out.name}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-# HTML renderer
-# ---------------------------------------------------------------------------
 
 def _morale_checkboxes(pool: int, label: str, color: str = "#c85320") -> str:
     boxes = "".join(
@@ -998,6 +891,7 @@ def _intel_lead_cards(leads: List[Dict]) -> str:
             f'<div style="margin-top:4px;font-size:13px;">{_e(lead.get("action",""))}</div>'
             f'<div style="margin-top:2px;font-size:12px;color:#555;">Check: {_e(lead.get("check",""))}</div>'
             + (f'<div style="margin-top:4px;font-size:12px;color:#3a6898;font-weight:bold;">If successful: {_e(effect_str)}</div>' if effect_str else "")
+            + f'<div style="margin-top:2px;font-size:12px;color:#7b1e1e;">On failure: {_e(lead.get("failure") or "the prep time is spent without finishing the upgrade -- no modifier gained, and the crew is committed when the attack lands.")}</div>'
             + f'</div>'
         )
     return cards
@@ -1124,6 +1018,8 @@ def render_defense_module(
 </div>
 """
 
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, faction)
 
 
@@ -1274,9 +1170,10 @@ async def build_defense_module(mission: dict, out_dir: Optional[Path] = None) ->
 
     profile    = _get_profile(opposing)
     army       = ARMY_TYPES[profile["army_style"]]
-    tier_data  = _tier_scale(tier)
+    tier_data  = _tier_scale(mission)
     location   = _pick_location(faction)
     strength   = _party_strength()
+    target_cr  = mission_cr(mission)
 
     # Morale pool = base * tier multiplier, rounded to int
     morale_pool = max(5, int(
@@ -1284,7 +1181,11 @@ async def build_defense_module(mission: dict, out_dir: Optional[Path] = None) ->
         * tier_data["morale_mult"]
     ))
 
-    logger.info(f"[DEFENSE] Army={army['label']} | morale={morale_pool} | waves={tier_data['wave_count']} | location={location}")
+    logger.info(
+        f"[DEFENSE] Army={army['label']} | difficulty={mission_difficulty(mission)} "
+        f"({difficulty_band(mission)}) | CR={target_cr} | morale={morale_pool} "
+        f"| waves={tier_data['wave_count']} | location={location}"
+    )
 
     # Generate content concurrently where possible
     briefing_task      = asyncio.create_task(_generate_briefing(mission, location, profile))
@@ -1313,15 +1214,12 @@ async def build_defense_module(mission: dict, out_dir: Optional[Path] = None) ->
     # A1111 map — runs after defenses so the prompt includes actual features/upgrades
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_defense_map(location, faction, defenses, out_dir)
-        else:
-            logger.warning("[DEFENSE] A1111 not available — skipping map")
+        map_path = await _generate_defense_map(location, faction, defenses, out_dir)
 
     # Mimir: create module + upload map + catalog-enriched wave enemies
-    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, enrich_monsters as _me, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="defense")
-    _d_enemies = _defense_mimir_enemies(waves, army, profile)
+    _d_enemies = _defense_mimir_enemies(waves, army, profile, target_cr=target_cr)
     _enriched = await _me(_mimir_id or "", _d_enemies)
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Defense Map")
@@ -1337,19 +1235,24 @@ async def build_defense_module(mission: dict, out_dir: Optional[Path] = None) ->
                     for _e in _d_enemies:
                         if not _e.get("name"):
                             continue
+                        # Curated monsters are already on DDB with their real stats.
+                        # Re-pushing would just create a second, worse copy.
+                        if _e.get("ddb_url"):
+                            logger.debug(f"[DDB_HB] Already on DDB, skipping: {_e['name']!r}")
+                            continue
                         _cr = str(_e.get("cr", "1"))
                         try:
                             _cr_num = float(_cr.replace("1/8", "0.125").replace("1/4", "0.25").replace("1/2", "0.5"))
                         except Exception:
                             _cr_num = 1.0
-                        _prebuilt = {
+                        _prebuilt = dict(_e.get("statblock") or {}) or {
                             "hp":            _e.get("hp") or max(1, int(_cr_num * 13 + 7)),
                             "ac":            _e.get("ac") or max(10, min(18, int(_cr_num + 12))),
                             "creature_type": _e.get("creature_type", "humanoid"),
                             "speed":         _e.get("speed", "30 ft."),
                         }
                         _atks = _e.get("attacks", [])
-                        if _atks:
+                        if _atks and not _prebuilt.get("actions"):
                             _prebuilt["actions"] = "\n\n".join(
                                 f"**{a.split('.')[0]}.** {'.'.join(a.split('.')[1:]).strip()}"
                                 if '.' in a else f"**Attack.** {a}"
@@ -1360,16 +1263,17 @@ async def build_defense_module(mission: dict, out_dir: Optional[Path] = None) ->
                             logger.info(f"[DDB_HB] Direct push: {_e['name']!r} CR {_cr}")
                         except Exception as _de:
                             logger.warning(f"[DDB_HB] Direct push failed for {_e.get('name')!r}: {_de}")
-                asyncio.create_task(_push_all_direct())
+                await _push_all_direct()
         except Exception as _dex:
-            logger.warning(f"[DDB_HB] Could not start direct push task: {_dex}")
+            logger.warning(f"[DDB_HB] DDB direct push failed: {_dex}")
 
     # Module HTML
     module_html = render_defense_module(
         mission, location, profile, army, briefing, defenses,
         watch_events, intel_leads, waves, morale_pool, strength, map_path, out_dir,
     )
-    module_html += _ms(_enriched, [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms(_enriched, _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     # Session HTML
@@ -1456,8 +1360,8 @@ async def build_defense_module(mission: dict, out_dir: Optional[Path] = None) ->
 
     # DB slug
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="DEFENSE")
     except Exception as _e:
         logger.warning(f"[DEFENSE] Could not write module_slug: {_e}")
 

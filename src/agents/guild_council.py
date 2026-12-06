@@ -92,6 +92,37 @@ COUNCIL_PRESIDENT = {
 }
 
 
+# The two literals above are now SEED DATA ONLY -- the live roster is the
+# `council_seats` table. They stay as the fallback for a fresh install whose
+# table has not been seeded yet, because convening an empty council is worse
+# than convening a stale one. Note the president literal is the very drift that
+# motivated the move: Mari Fen is rank Member and runs the Adventurers Guild
+# front desk. She was never Guildmaster; Aldric Vane is.
+
+def council_members() -> list[dict]:
+    """Voting seats, from the DB, falling back to the literal above."""
+    try:
+        from src.council_registry import get_members
+        seats = get_members()
+        if seats:
+            return seats
+    except Exception as exc:
+        logger.debug(f"[council] seat lookup failed, using literals: {exc}")
+    return COUNCIL_MEMBERS
+
+
+def council_president() -> dict:
+    """The tiebreaker seat, from the DB, falling back to the literal above."""
+    try:
+        from src.council_registry import get_president
+        seat = get_president()
+        if seat:
+            return seat
+    except Exception as exc:
+        logger.debug(f"[council] president lookup failed, using literal: {exc}")
+    return COUNCIL_PRESIDENT
+
+
 # ── Data Classes ───────────────────────────────────────────────────────────
 
 @dataclass
@@ -130,6 +161,11 @@ async def _ollama_call(prompt: str, num_predict: int = 300) -> Optional[str]:
     # We always pass at least 1024 regardless of what the caller requested.
     effective_predict = max(num_predict, 1024)
 
+    # Fit the context window to the prompt + reply instead of a fixed 8192 —
+    # an oversized prompt is silently truncated by Ollama (empty/1-char reply).
+    _needed = len(prompt) // 4 + effective_predict + 768
+    _num_ctx = next((c for c in (8192, 12288, 16384, 24576, 32768) if c >= _needed), 32768)
+
     try:
         from src.ollama_queue import call_ollama
         data = await call_ollama(
@@ -140,7 +176,7 @@ async def _ollama_call(prompt: str, num_predict: int = 300) -> Optional[str]:
                 "options": {
                     "num_predict": effective_predict,
                     "think": True,
-                    "num_ctx": 8192,
+                    "num_ctx": _num_ctx,
                 },
             },
             timeout=240.0,
@@ -404,6 +440,72 @@ Do NOT include any other text, preamble, or markdown fences."""
 
     # ── Member voting ──────────────────────────────────────────────────────
 
+    @staticmethod
+    def _live_seat(member: dict) -> str:
+        """What the WORLD currently knows about this councillor.
+
+        The seat definitions above are static strings. The person behind them is a
+        real `npcs` row with a motivation, a secret, live relationships, open grief
+        and a faction standing that moves. Without this the council debates as six
+        interchangeable policy analysts; with it, Director Myra Kess is mourning
+        Corvin Thale and wants him raised, which is not a neutral position to hold
+        when the ruling touches the resurrection market.
+        """
+        try:
+            from src.db_api import raw_query
+            from src.npc_dossier import resolve_npc, build_dossier, _plain
+            from src.npc_bonds import get_bonds
+        except Exception:
+            return ""
+
+        name = str(member.get("name") or "")
+        rows = raw_query("SELECT * FROM npcs WHERE name = %s LIMIT 1", (name,)) or []
+        npc = rows[0] if rows else resolve_npc(name)
+        if not npc:
+            return ""
+
+        lines: list[str] = []
+        d = build_dossier(npc)
+        if d.get("motivation"):
+            lines.append(f"What you actually want: {d['motivation']}")
+        if d.get("secret"):
+            lines.append(f"What you never say aloud (it shapes you anyway): {d['secret']}")
+        if d.get("oracle_notes"):
+            lines.append(f"Underneath: {d['oracle_notes']}")
+
+        # Ties AMONG the council are where dissent comes from.
+        seat_names = {m["name"] for m in council_members()} | {council_president()["name"]}
+        for bond in get_bonds(int(npc["id"]), active_only=False):
+            other = str(bond.get("other_name") or "")
+            if bond.get("status") == "mourning":
+                stance = bond.get("stance")
+                if stance == "seeking_return":
+                    lines.append(
+                        f"OPEN WOUND: your {bond['bond_type']} {other} is dead and NOT yet "
+                        f"lost to the Tower. You want them back. Anything touching "
+                        f"resurrection, the Choir, or the price of a soul is personal.")
+                elif stance == "wants_them_gone":
+                    lines.append(f"Your {bond['bond_type']} {other} is dead and you would "
+                                 f"rather the grave held.")
+            elif bond.get("bond_type") in ("rival", "enemy") and bond.get("status") == "active":
+                at_table = " — and they sit at this table" if other in seat_names else ""
+                label = {"rival": "rivals", "enemy": "enemies"}[bond["bond_type"]]
+                lines.append(f"You are {label} with {other}{at_table}.")
+
+        standing = d.get("standing") or {}
+        if standing.get("reputation_score") is not None:
+            lines.append(f"Your faction currently stands at {standing['reputation_score']}"
+                         + (f" ({standing['tier']})" if standing.get("tier") else "")
+                         + " with the adventurers who do the actual work.")
+        for c in (d.get("consequences") or [])[:2]:
+            # _plain strips the Discord bulletin formatting these are stored with;
+            # raw emoji and **bold** teach the model to write press releases.
+            moment = _plain(c.get("notable_moments"), 170)
+            if moment:
+                lines.append(f"Recently, and you have not forgotten it: {moment}")
+
+        return "\n".join(lines)
+
     async def _member_vote(
         self,
         member: dict,
@@ -428,11 +530,14 @@ Do NOT include any other text, preamble, or markdown fences."""
         else:
             speak_note = "You speak first. Set the tone for the debate."
 
+        live = self._live_seat(member)
+        live_block = f"\nWHAT IS TRUE OF YOU RIGHT NOW:\n{live}\n" if live else ""
+
         prompt = f"""You are {member['name']}, {member['title']} of the {member['faction']}.
 Your agenda: {member['agenda']}
 Your bias: {member['bias']}
 Your voice: {member['voice']}
-
+{live_block}
 WORLD CONTEXT:
 {briefing[:500]}
 
@@ -441,12 +546,20 @@ PROPOSED RULING:
 {debate_context}
 {speak_note}
 
-Do not merely vote your faction bias. In 2-3 sentences:
-- Name the strongest argument FOR the ruling
-- Name the strongest objection or cost
-- Explain why your faction accepts or rejects that tradeoff
+Speak as this person, not as a policy analyst. Do NOT write a balanced summary of
+pros and cons — that is how six different people end up sounding identical. Argue
+the way YOU argue: grandstand, cite precedent, make it about money, make it about
+the dead, be contemptuous, be tired. Use your own cadence and your own fixations.
 
-Format exactly:
+Concrete over abstract. Name a district, a faction, a person, a number, or
+something from "what is true of you right now" — that is what makes a position
+land instead of evaporating. If you are personally compromised on this, the room
+should be able to hear it even if you refuse to admit it.
+
+You may vote against your own faction's interest if this particular issue costs
+you something you care about more. Say so plainly when it happens.
+
+2-4 sentences. Format exactly:
 POSITION: [your statement]
 VOTE: YES  or  VOTE: NO"""
 
@@ -488,11 +601,14 @@ VOTE: YES  or  VOTE: NO"""
             for speaker, stmt in prior_statements:
                 debate_context += f'  {speaker}: "{stmt}"\n'
 
+        live = self._live_seat(member)
+        live_block = f"\nWHAT IS TRUE OF YOU RIGHT NOW:\n{live}\n" if live else ""
+
         prompt = f"""You are {member['name']}, {member['title']} of the {member['faction']}.
 Your agenda: {member['agenda']}
 Your bias: {member['bias']}
 Your voice: {member['voice']}
-
+{live_block}
 WORLD CONTEXT:
 {briefing[:700]}
 
@@ -506,6 +622,10 @@ Requirements:
 - Directly answer or challenge at least one prior argument if any exists
 - State one condition, amendment, or concession that would make this ruling acceptable or unacceptable
 - Give a concrete reason grounded in your faction's interests, not a generic slogan
+- Sound like YOURSELF, not like a committee. Six people reading the same balanced
+  brief is how this room turns into one voice. If something above makes this
+  personal for you, let it show, or let the effort of hiding it show
+- If you are at odds with someone at this table, address them by name
 - 2-3 sentences only
 
 Output only your spoken argument."""
@@ -574,7 +694,7 @@ Output ONLY JSON:
         prior_statements: list[tuple[str, str]] | None = None,
     ) -> tuple[str, str]:
         """Ask the President for a tiebreaker vote, with full debate context."""
-        p = COUNCIL_PRESIDENT
+        p = council_president()
         debate_block = ""
         if prior_statements:
             debate_block = "\nTHE COUNCIL DEBATE:\n"
@@ -627,7 +747,7 @@ VOTE: YES  (or VOTE: NO)"""
         prior_statements: list[tuple[str, str]] = []
 
         # Sequential debate — each member sees what came before
-        for member in COUNCIL_MEMBERS:
+        for member in council_members():
             logger.info(f"🏛️   → asking {member['name']} ({member['faction']}) ...")
             try:
                 vote, statement = await self._member_vote(
@@ -664,7 +784,7 @@ VOTE: YES  (or VOTE: NO)"""
             ruling.tiebreak_used = True
             pv, ps = await self._president_vote(ruling_proposal, briefing, prior_statements)
             ruling.tiebreak_vote = pv
-            ruling.positions[COUNCIL_PRESIDENT["name"]] = ps
+            ruling.positions[council_president()["name"]] = ps
             ruling.passed = (pv == "YES")
 
         result_str = "PASSED" if ruling.passed else "FAILED"
@@ -684,7 +804,7 @@ VOTE: YES  (or VOTE: NO)"""
         debate_statements: list[tuple[str, str]] = []
 
         logger.info(f"Council ruling {index}: debate round opening")
-        for member in COUNCIL_MEMBERS:
+        for member in council_members():
             logger.info(f"Council debate: {member['name']} ({member['faction']})")
             try:
                 statement = await self._member_debate_statement(
@@ -711,7 +831,7 @@ VOTE: YES  (or VOTE: NO)"""
         )
         prior_statements = debate_statements[:]
 
-        for member in COUNCIL_MEMBERS:
+        for member in council_members():
             logger.info(f"Council vote: {member['name']} ({member['faction']})")
             try:
                 vote, statement = await self._member_vote(
@@ -744,7 +864,7 @@ VOTE: YES  (or VOTE: NO)"""
             ruling.tiebreak_used = True
             pv, ps = await self._president_vote(final_proposal, briefing, prior_statements)
             ruling.tiebreak_vote = pv
-            ruling.positions[COUNCIL_PRESIDENT["name"]] = ps
+            ruling.positions[council_president()["name"]] = ps
             ruling.passed = (pv == "YES")
 
         result_str = "PASSED" if ruling.passed else "FAILED"
@@ -874,7 +994,7 @@ VOTE: YES  (or VOTE: NO)"""
             no_count  = len(ruling.votes_no)
             vote_str  = f"{yes_count}-{no_count}"
             if ruling.tiebreak_used:
-                vote_str += f" (tiebreak: {COUNCIL_PRESIDENT['name']} voted {ruling.tiebreak_vote})"
+                vote_str += f" (tiebreak: {council_president()['name']} voted {ruling.tiebreak_vote})"
 
             lines += [
                 f"─────────────────────────────────",
@@ -884,7 +1004,7 @@ VOTE: YES  (or VOTE: NO)"""
             ]
 
             # Member positions
-            for member in COUNCIL_MEMBERS:
+            for member in council_members():
                 mname = member["name"]
                 vote_icon = "✅" if mname in ruling.votes_yes else "❌"
                 statement = ruling.positions.get(mname, "")
@@ -894,7 +1014,7 @@ VOTE: YES  (or VOTE: NO)"""
 
             # Tiebreak
             if ruling.tiebreak_used:
-                pname = COUNCIL_PRESIDENT["name"]
+                pname = council_president()["name"]
                 tie_icon = "✅" if ruling.tiebreak_vote == "YES" else "❌"
                 lines.append(f"{tie_icon} **{pname}** *(tiebreaker)*")
                 pstatement = ruling.positions.get(pname, "")
@@ -967,16 +1087,15 @@ VOTE: YES  (or VOTE: NO)"""
     # ── World change application ───────────────────────────────────────────
 
     def _load_decided_topics(self) -> list[dict]:
-        """Load all previously decided rulings (pass or fail) from global_state."""
-        from src.db_api import raw_query
+        """Previously decided rulings (pass or fail), so topics are not repeated.
+
+        Reads `council_rulings` rows. This used to decode a 64KB JSON list out
+        of global_state and slice it to the last 200 -- a cap that existed only
+        because the whole history had to fit in one column.
+        """
         try:
-            rows = raw_query(
-                "SELECT state_value FROM global_state WHERE state_key = %s",
-                (self._RULINGS_STATE_KEY,),
-            )
-            if rows and rows[0].get("state_value"):
-                val = rows[0]["state_value"]
-                return json.loads(val) if isinstance(val, str) else val
+            from src.council_registry import recent_rulings
+            return recent_rulings(limit=300)
         except Exception as e:
             logger.warning(f"🏛️ Could not load decided topics: {e}")
         return []
@@ -986,19 +1105,23 @@ VOTE: YES  (or VOTE: NO)"""
         from src.db_api import raw_query, raw_execute
         applied = []
 
-        existing = self._load_decided_topics()
-
         for ruling in all_rulings:
-            record = {
-                "date":      datetime.now().isoformat(),
-                "topic":     ruling.topic,
-                "proposal":  ruling.proposal,
-                "votes_yes": ruling.votes_yes,
-                "votes_no":  ruling.votes_no,
-                "tiebreak":  ruling.tiebreak_used,
-                "passed":    ruling.passed,
-            }
-            existing.append(record)
+            # One row per ruling, one row per vote. Individual positions are
+            # kept alongside the vote, which the JSON blob threw away entirely.
+            try:
+                from src.council_registry import record_ruling
+                record_ruling(
+                    topic=ruling.topic,
+                    proposal=ruling.proposal,
+                    passed=ruling.passed,
+                    tiebreak=ruling.tiebreak_used,
+                    votes_yes=ruling.votes_yes,
+                    votes_no=ruling.votes_no,
+                    positions=ruling.positions,
+                    tiebreak_vote=ruling.tiebreak_vote,
+                )
+            except Exception as e:
+                logger.warning(f"🏛️ Could not persist ruling '{ruling.topic}': {e}")
 
             # Post passed rulings to news_memory for world continuity
             if ruling.passed:
@@ -1018,26 +1141,9 @@ VOTE: YES  (or VOTE: NO)"""
             else:
                 applied.append(f"Ruling rejected (recorded): {ruling.topic}")
 
-        # Persist all rulings (keep last 200) in global_state
-        try:
-            payload = json.dumps(existing[-200:], ensure_ascii=False)
-            exists = raw_query(
-                "SELECT id FROM global_state WHERE state_key = %s",
-                (self._RULINGS_STATE_KEY,),
-            )
-            if exists:
-                raw_execute(
-                    "UPDATE global_state SET state_value = %s WHERE state_key = %s",
-                    (payload, self._RULINGS_STATE_KEY),
-                )
-            else:
-                raw_execute(
-                    "INSERT INTO global_state (state_key, state_value) VALUES (%s, %s)",
-                    (self._RULINGS_STATE_KEY, payload),
-                )
-        except Exception as e:
-            logger.warning(f"🏛️ Could not persist rulings to global_state: {e}")
-
+        # Rulings are persisted per-ruling above, into `council_rulings` /
+        # `council_ruling_votes`. The old global_state JSON blob is archived
+        # under `council_rulings_archived_json`; nothing writes it any more.
         return applied
 
     # ── Journal ────────────────────────────────────────────────────────────

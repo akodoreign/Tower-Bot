@@ -90,9 +90,55 @@ def _db_rows_to_list(rows) -> list:
     return result
 
 
+def _archive_query_in_batches(category: str, where_sql: str = "", params: tuple = (), batch_size: int = 500) -> int:
+    """Append matching DB rows to an archive without loading a whole table at once."""
+    from src.db_api import raw_query
+
+    total = 0
+    last_id = 0
+    while True:
+        rows = raw_query(
+            f"SELECT * FROM {category} WHERE id > %s {where_sql} ORDER BY id ASC LIMIT %s",
+            (last_id, *params, batch_size),
+        ) or []
+        if not rows:
+            break
+        records = _db_rows_to_list(rows)
+        total += _append_to_archive(category, records)
+        last_id = int(rows[-1]["id"])
+        if len(rows) < batch_size:
+            break
+    return total
+
+
+def _archive_named_query_in_batches(category: str, table: str, where_sql: str = "", params: tuple = (), batch_size: int = 500) -> int:
+    """Append rows from table into a differently named archive category."""
+    from src.db_api import raw_query
+
+    total = 0
+    last_id = 0
+    while True:
+        rows = raw_query(
+            f"SELECT * FROM {table} WHERE id > %s {where_sql} ORDER BY id ASC LIMIT %s",
+            (last_id, *params, batch_size),
+        ) or []
+        if not rows:
+            break
+        records = _db_rows_to_list(rows)
+        total += _append_to_archive(category, records)
+        last_id = int(rows[-1]["id"])
+        if len(rows) < batch_size:
+            break
+    return total
+
+
 def _archive_missions() -> int:
     """Archive completed/failed/expired missions from DB."""
     try:
+        count = _archive_query_in_batches("missions", "AND status IN ('completed','failed','expired')")
+        if count:
+            logger.info("Archived %d resolved missions", count)
+        return count
         from src.db_api import raw_query, raw_execute
         rows = raw_query(
             "SELECT * FROM missions WHERE status IN ('completed','failed','expired')"
@@ -111,6 +157,10 @@ def _archive_missions() -> int:
 def _archive_towerbay() -> int:
     """Archive sold/ended TowerBay auctions from DB."""
     try:
+        count = _archive_named_query_in_batches("towerbay", "towerbay_auctions", "AND status IN ('sold','ended','expired')")
+        if count:
+            logger.info("Archived %d TowerBay auctions", count)
+        return count
         from src.db_api import raw_query
         rows = raw_query(
             "SELECT * FROM towerbay_auctions WHERE status IN ('sold','ended','expired')"
@@ -129,6 +179,10 @@ def _archive_towerbay() -> int:
 def _archive_player_listings() -> int:
     """Archive closed player listings (sold/unsold) from DB."""
     try:
+        count = _archive_query_in_batches("player_listings", "AND status IN ('sold','unsold','expired')")
+        if count:
+            logger.info("Archived %d player listings", count)
+        return count
         from src.db_api import raw_query
         rows = raw_query(
             "SELECT * FROM player_listings WHERE status IN ('sold','unsold','expired')"
@@ -147,6 +201,10 @@ def _archive_player_listings() -> int:
 def _archive_bounties() -> int:
     """Archive resolved/completed bounties from DB."""
     try:
+        count = _archive_query_in_batches("bounties", "AND status IN ('completed','expired','cancelled')")
+        if count:
+            logger.info("Archived %d bounties", count)
+        return count
         from src.db_api import raw_query
         rows = raw_query(
             "SELECT * FROM bounties WHERE status IN ('completed','expired','cancelled')"
@@ -165,6 +223,10 @@ def _archive_bounties() -> int:
 def _archive_missing_persons() -> int:
     """Archive resolved missing persons cases from DB."""
     try:
+        count = _archive_query_in_batches("missing_persons", "AND status IN ('found','resolved','closed')")
+        if count:
+            logger.info("Archived %d missing persons cases", count)
+        return count
         from src.db_api import raw_query
         rows = raw_query(
             "SELECT * FROM missing_persons WHERE status IN ('found','resolved','closed')"
@@ -183,6 +245,10 @@ def _archive_missing_persons() -> int:
 def _archive_outcomes() -> int:
     """Archive mission outcome debriefs from DB."""
     try:
+        count = _archive_named_query_in_batches("outcomes", "mission_outcomes")
+        if count:
+            logger.info("Archived %d mission outcomes", count)
+        return count
         from src.db_api import raw_query
         rows = raw_query("SELECT * FROM mission_outcomes ORDER BY id") or []
         records = _db_rows_to_list(rows)
@@ -199,26 +265,15 @@ def _archive_outcomes() -> int:
 def _archive_graveyard() -> int:
     """Archive tower-absorbed NPCs from DB (status=dead, tower_absorbed=1)."""
     try:
+        count = _archive_named_query_in_batches("graveyard", "npcs", "AND status = 'dead' AND tower_absorbed = 1")
+        if count:
+            logger.info("Archived %d tower-absorbed NPCs", count)
+        return count
         from src.db_api import raw_query
         rows = raw_query(
-            "SELECT * FROM npcs WHERE status = 'dead'"
+            "SELECT * FROM npcs WHERE status = 'dead' AND tower_absorbed = 1"
         ) or []
-        records = _db_rows_to_list(rows)
-        absorbed = [r for r in records if r.get("data_json", {}) and
-                    (r.get("tower_absorbed") or
-                     (isinstance(r.get("data_json"), dict) and r["data_json"].get("tower_absorbed")))]
-        if not absorbed:
-            # Try parsing data_json string
-            import json as _j
-            for r in records:
-                dj = r.get("data_json")
-                if isinstance(dj, str):
-                    try:
-                        dj = _j.loads(dj)
-                    except Exception:
-                        dj = {}
-                if dj.get("tower_absorbed"):
-                    absorbed.append(r)
+        absorbed = _db_rows_to_list(rows)
         if not absorbed:
             return 0
         count = _append_to_archive("graveyard", absorbed)

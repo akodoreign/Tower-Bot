@@ -939,7 +939,8 @@ def _faction_color(faction: str) -> str:
     return "#3a6898"
 
 
-def _page(title: str, content_html: str, faction: str = "") -> str:
+def _page(title: str, content_html: str, faction: str = "",
+          mission_id: int | None = None) -> str:
     fc  = _faction_color(faction)
     css = _CSS.replace("--faction:    #3a6898;", f"--faction:    {fc};")
 
@@ -953,6 +954,8 @@ def _page(title: str, content_html: str, faction: str = "") -> str:
         '</nav>'
     )
 
+    mid_js = f"const MISSION_ID = {mission_id};" if mission_id else "const MISSION_ID = null;"
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -960,6 +963,7 @@ def _page(title: str, content_html: str, faction: str = "") -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{_html.escape(title)}</title>
 <style>{css}</style>
+<script>{mid_js}</script>
 </head>
 <body>
 <div class="page clearfix">

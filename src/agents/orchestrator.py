@@ -175,7 +175,9 @@ class AgentOrchestrator:
         """Calculate key mission metrics from MySQL missions table."""
         try:
             from src.db_api import raw_query as _rq
-            rows = _rq("SELECT title, status, tier, faction, mission_json FROM missions ORDER BY id") or []
+            # SELECT * -- `difficulty` is a real column absent from mission_json
+            # on ~2/3 of rows; naming a subset read it off the blob instead.
+            rows = _rq("SELECT * FROM missions ORDER BY id") or []
             missions = []
             for row in rows:
                 mj = row.get("mission_json") or {}
@@ -185,17 +187,14 @@ class AgentOrchestrator:
                     except Exception:
                         mj = {}
                 s = row["status"]
-                m = {**mj, "title": row["title"], "tier": row["tier"], "faction": row["faction"],
-                     "outcome": s if s in ("completed","failed","expired") else None}
+                m = dict(mj) if isinstance(mj, dict) else {}
+                m.update({k: v for k, v in row.items()
+                          if k != "mission_json" and v is not None})
+                m["outcome"] = s if s in ("completed", "failed", "expired") else None
                 missions.append(m)
-        except Exception:
-            mission_path = self.campaign_docs / "mission_memory.json"
-            if not mission_path.exists():
-                return {"total_missions": 0, "completion_rate": 0}
-            try:
-                missions = json.loads(mission_path.read_text(encoding="utf-8"))
-            except Exception:
-                return {"total_missions": 0, "completion_rate": 0}
+        except Exception as _db_err:
+            logger.warning(f"[orchestrator] mission stats DB query failed: {_db_err}")
+            return {"total_missions": 0, "completion_rate": 0}
 
         try:
             # Calculate stats
@@ -207,13 +206,13 @@ class AgentOrchestrator:
             # Difficulty distribution
             difficulty_dist = {}
             for m in missions[-30:]:  # Last 30
-                diff = m.get("difficulty_rating", 5)
+                diff = m.get("difficulty", m.get("difficulty_rating", 5))
                 difficulty_dist[diff] = difficulty_dist.get(diff, 0) + 1
             
             # Success rates by difficulty
-            deadly_dict = [m for m in missions if m.get("difficulty_rating", 5) >= 8]
-            hard_dict = [m for m in missions if 4 <= m.get("difficulty_rating", 5) <= 7]
-            easy_dict = [m for m in missions if m.get("difficulty_rating", 5) <= 3]
+            deadly_dict = [m for m in missions if m.get("difficulty", m.get("difficulty_rating", 5)) >= 8]
+            hard_dict = [m for m in missions if 4 <= m.get("difficulty", m.get("difficulty_rating", 5)) <= 7]
+            easy_dict = [m for m in missions if m.get("difficulty", m.get("difficulty_rating", 5)) <= 3]
             
             deadly_success = sum(1 for m in deadly_dict if m.get("outcome") == "completed") / len(deadly_dict) if deadly_dict else 0
             hard_success = sum(1 for m in hard_dict if m.get("outcome") == "completed") / len(hard_dict) if hard_dict else 0
@@ -225,7 +224,7 @@ class AgentOrchestrator:
                 "failed": failed,
                 "expired": expired,
                 "completion_rate": completed / total if total > 0 else 0,
-                "average_difficulty": sum(m.get("difficulty_rating", 5) for m in missions) / total if total > 0 else 5,
+                "average_difficulty": sum(m.get("difficulty", m.get("difficulty_rating", 5)) for m in missions) / total if total > 0 else 5,
                 "difficulty_distribution": difficulty_dist,
                 "deadly_success_rate": deadly_success,
                 "hard_success_rate": hard_success,
@@ -256,15 +255,9 @@ class AgentOrchestrator:
                                   "faction": row["faction"],
                                   "outcome": s if s in ("completed","failed","expired") else None})
             return missions
-        except Exception:
-            mission_path = self.campaign_docs / "mission_memory.json"
-            if not mission_path.exists():
-                return []
-            try:
-                missions = json.loads(mission_path.read_text(encoding="utf-8"))
-                return missions[-count:] if len(missions) > count else missions
-            except Exception:
-                return []
+        except Exception as _db_err:
+            logger.warning(f"[orchestrator] recent missions DB query failed: {_db_err}")
+            return []
     
     def _collect_code_files(self) -> Dict[str, str]:
         """Collect source code from mission builder modules."""
@@ -338,15 +331,9 @@ class AgentOrchestrator:
             npcs = [dict(r) for r in rows]
             total = (_rq("SELECT COUNT(*) as cnt FROM npcs WHERE status IN ('alive','injured','undead','doppelganger')") or [{}])[0].get("cnt", 0)
             return {"npcs": npcs, "total_count": total, "by_faction": {}}
-        except Exception:
-            roster_path = self.campaign_docs / "npc_roster.json"
-            if not roster_path.exists():
-                return {"npcs": [], "total_count": 0}
-            try:
-                npcs = json.loads(roster_path.read_text(encoding="utf-8"))
-                return {"npcs": npcs[:20], "total_count": len(npcs), "by_faction": {}}
-            except Exception:
-                return {"npcs": [], "total_count": 0}
+        except Exception as _db_err:
+            logger.warning(f"[orchestrator] NPC roster DB query failed: {_db_err}")
+            return {"npcs": [], "total_count": 0}
 
     def _collect_faction_info(self) -> Dict[str, Any]:
         """Collect faction information from MySQL."""
@@ -355,14 +342,9 @@ class AgentOrchestrator:
             rows = get_all_faction_reputations() or []
             return {r["faction_name"]: {"tier": r["tier"], "points": r["reputation_score"]}
                     for r in rows}
-        except Exception:
-            rep_path = self.campaign_docs / "faction_reputation.json"
-            if not rep_path.exists():
-                return {}
-            try:
-                return json.loads(rep_path.read_text(encoding="utf-8"))
-            except Exception:
-                return {}
+        except Exception as _db_err:
+            logger.warning(f"[orchestrator] faction reputation DB query failed: {_db_err}")
+            return {}
     
     def _get_difficulty_scale(self) -> Dict[int, str]:
         """Get the current difficulty scale mapping."""

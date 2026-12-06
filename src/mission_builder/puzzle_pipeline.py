@@ -1,4 +1,4 @@
-﻿"""
+"""
 puzzle_pipeline.py - Standalone hard puzzle mission modules.
 
 Puzzle missions are about solving a difficult, long-standing problem. They are
@@ -16,6 +16,7 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
@@ -481,6 +482,19 @@ def _calendar_stages() -> List[str]:
     ]
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "", tokens: int = 2200) -> str:
     messages = []
     if system:
@@ -490,7 +504,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 2200) -> str:
         "model": OLLAMA_MODEL,
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.78, "num_predict": tokens},
+        "options": {"temperature": 0.78, "num_predict": tokens, "num_ctx": _fit_ctx(system + prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -501,7 +515,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 2200) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=220.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -845,7 +859,16 @@ def _progress_track() -> str:
 
 
 def _research_table(routes: List[Dict[str, str]]) -> str:
-    rows = [(r["site"], f'{r["skill"]}; {r["time"]}; clue: {r["clue"]}') for r in routes]
+    rows = []
+    for r in routes:
+        setup   = r.get("setup") or f"Spend {r.get('time', 'time')} working {r.get('site', 'this lead')} via {r.get('skill', 'the skill')}."
+        success = r.get("clue", "")
+        failure = r.get("failure") or "the lead dead-ends or costs extra time; the clue must come from another route."
+        rows.append((
+            r["site"],
+            f"{r.get('skill', '')} ({r.get('time', '')}) | Setup: {setup} | "
+            f"On Success: clue -- {success} | On Failure: {failure}",
+        ))
     return _table(rows)
 
 
@@ -911,7 +934,9 @@ def render_puzzle_module(mission: dict, sponsor: str, puzzle_type: str, plan: Di
     body += _card("Wrong Attempts And World Movement", "<h3>Wrong / Partial Attempts</h3>" + _ul(plan.get("wrong_attempts", [])) + "<h3>World Keeps Turning</h3>" + _ul(plan.get("world_moves", [])), "#8a5a1f")
     body += _card("Rival Pressure / Light Skirmishes", _ul(random.sample(LIGHT_SKIRMISHES, 3)) + "<p>Skirmishes should be nonlethal pressure: delay, distract, steal credit, or get ahead. Combat is not the solve method.</p>", "#555")
     body += _card("Debrief / Scholar Review", f'<p>{_e(plan.get("debrief", ""))}</p><p><strong>Debrief modes:</strong> {_e(", ".join(DEBRIEF_TYPES))}</p><p><strong>News:</strong> {_e(plan.get("news_angle", ""))}</p><textarea rows="3" style="width:100%;font-family:inherit;" placeholder="Scholar review notes..."></textarea>', "#2a6a2a")
-    return _page(title, body, sponsor)
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
+    return _page(title, body, sponsor, mission_id=mission.get("id"))
 
 
 def render_puzzle_session(mission: dict, sponsor: str, puzzle_type: str, plan: Dict[str, Any], research_routes: List[Dict[str, str]], strength: Dict[str, Any], calendar: List[str]) -> str:
@@ -930,7 +955,7 @@ def render_puzzle_session(mission: dict, sponsor: str, puzzle_type: str, plan: D
     body += _card("Calendar", _checks(calendar), "#8a5a1f")
     body += _card("Puzzle Board", _puzzle_board(), "#555")
     body += _card("DM Key Snapshot", _table([("Answer", plan.get("answer_key", "")), ("Steps", "; ".join(plan.get("exact_solution_steps", [])[:4])), ("Unstick", "; ".join(plan.get("unstick_notes", [])[:3]))]), "#7b1e1e")
-    return _page(title, body, sponsor)
+    return _page(title, body, sponsor, mission_id=mission.get("id"))
 
 
 def _safe_filename(text: str, maxlen: int = 50) -> str:
@@ -955,10 +980,11 @@ async def build_puzzle_module(mission: dict, out_dir: Optional[Path] = None) -> 
 
     plan = await _generate_plan(mission, sponsor, puzzle_type, seeds, research_routes, strength)
 
-    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="puzzle")
     module_html = render_puzzle_module(mission, sponsor, puzzle_type, plan, research_routes, strength, calendar)
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
     session_html = render_puzzle_session(mission, sponsor, puzzle_type, plan, research_routes, strength, calendar)
     (out_dir / "session.html").write_text(session_html, encoding="utf-8")
@@ -1040,7 +1066,24 @@ async def build_puzzle_module(mission: dict, out_dir: Optional[Path] = None) -> 
             {"title": f"{title} — DM Notes",      "type": "dm_notes",    "content": dm_md},
             {"title": f"{title} — Clue Guide",    "type": "custom",      "content": chart_md},
         ])
-    box_components = component_links(has_maps=False)
+    # Pull a puzzle-site map from the library
+    _pz_maps: list = []
+    try:
+        from src.battle_map_library import copy_library_map_for_mission
+        from src.mission_builder.html_renderer import render_maps_page
+        _lib = copy_library_map_for_mission(mission, out_dir / "maps" / "puzzle_site.png",
+                                            mission_type="puzzle", map_type="interior")
+        if _lib:
+            _pz_maps = [_lib]
+            (out_dir / "maps.html").write_text(
+                render_maps_page(title, sponsor, _pz_maps, "{}"), encoding="utf-8"
+            )
+    except Exception as _me:
+        logger.warning(f"[PUZZLE] Library map failed: {_me}")
+
+    box_components = component_links(has_maps=bool(_pz_maps))
+    if _pz_maps:
+        box_components.append(("maps", "maps.html"))
 
     try:
         from src.mission_builder.html_renderer import render_index
@@ -1053,7 +1096,7 @@ async def build_puzzle_module(mission: dict, out_dir: Optional[Path] = None) -> 
             chapters=[],
             components=box_components,
             chart_pack=None,
-            map_count=0,
+            map_count=len(_pz_maps),
         )
         index_path = out_dir / "index.html"
         index_path.write_text(index_html, encoding="utf-8")
@@ -1062,8 +1105,8 @@ async def build_puzzle_module(mission: dict, out_dir: Optional[Path] = None) -> 
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="PUZZLE")
     except Exception as e:
         logger.warning(f"[PUZZLE] Could not write module_slug: {e}")
 

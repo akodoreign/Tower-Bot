@@ -17,6 +17,9 @@ import logging
 import os
 import re
 import sys
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -27,28 +30,57 @@ _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[mKGHFJABCDnsr]')
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from flask import Flask, jsonify, render_template, request, send_from_directory
-try:
-    from flask_cors import CORS
-    _cors_available = True
-except ImportError:
-    _cors_available = False
+from flask import Flask, g, jsonify, render_template, request, send_from_directory
 
 app = Flask(
     __name__,
     template_folder="MissionGenerator-Designs",
     static_folder="MissionGenerator-Designs",
 )
-if _cors_available:
-    CORS(app)
+# No CORS: the dashboard page is same-origin and nothing else calls the API
+# from a browser. The old Access-Control-Allow-Origin: * let any website read it.
 
-# Add CORS headers manually if flask_cors not installed
-@app.after_request
-def _add_cors(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
-    return response
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
+
+
+def _host_only(netloc: str) -> str:
+    """'example.com:5001' -> 'example.com'; '[::1]:5001' -> '[::1]'."""
+    netloc = (netloc or "").strip().lower()
+    if netloc.startswith("["):
+        return netloc.split("]")[0] + "]"
+    return netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
+
+
+def _allowed_origins() -> set[str]:
+    extra = os.getenv("DASHBOARD_ALLOWED_ORIGINS", "")
+    return {o.strip().rstrip("/").lower() for o in extra.split(",") if o.strip()}
+
+
+@app.before_request
+def _refuse_cross_site():
+    """Block other websites from driving the dashboard through a visitor's browser.
+
+    Writes parse JSON with force=True, so a cross-site text/plain POST needs no
+    CORS preflight; browsers mark it with Sec-Fetch-Site / Origin. Requests from
+    this PC must also name a loopback host, which stops DNS rebinding (a site
+    pointing its own name at 127.0.0.1). Non-browser callers send neither header.
+    """
+    if _is_loopback() and not _is_external():
+        if _host_only(request.host) not in _LOOPBACK_HOSTS:
+            return jsonify({"ok": False, "error": "unexpected Host"}), 403
+    if request.method not in _UNSAFE_METHODS:
+        return None
+    if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+        return jsonify({"ok": False, "error": "cross-site request refused"}), 403
+    origin = (request.headers.get("Origin") or "").rstrip("/").lower()
+    if origin and origin != "null":
+        from urllib.parse import urlsplit
+        if urlsplit(origin).netloc != (request.host or "").lower() and origin not in _allowed_origins():
+            return jsonify({"ok": False, "error": "cross-site request refused"}), 403
+    elif origin == "null":
+        return jsonify({"ok": False, "error": "cross-site request refused"}), 403
+    return None
 
 DOCS_DIR = PROJECT_ROOT / "campaign_docs"
 
@@ -74,6 +106,82 @@ def _pick_text(*values: object) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def _mission_generation_context_block(limit: int = 6) -> str:
+    """Build a compact live-world context block for dashboard mission seeds."""
+    try:
+        from src.db_api import get_global_state, raw_query
+    except Exception as exc:
+        logger.warning(f"mission context unavailable: {exc}")
+        return "Live world context unavailable; use the submitted brief and location context."
+
+    def _rows(query: str, params: tuple = ()) -> list[dict]:
+        try:
+            return raw_query(query, params) or []
+        except Exception as exc:
+            logger.warning(f"mission context query failed: {exc}")
+            return []
+
+    def _trim(text: object, max_len: int = 240) -> str:
+        clean = re.sub(r"\s+", " ", str(text or "")).strip()
+        return clean[:max_len].rstrip()
+
+    news = [
+        _trim(row.get("facts") or row.get("bulletin_text"))
+        for row in _rows(
+            "SELECT facts, bulletin_text FROM news_memory ORDER BY created_at DESC, id DESC LIMIT %s",
+            (limit,),
+        )
+    ]
+    outcomes = []
+    for row in _rows(
+        "SELECT mission_title, result, key_decisions, loose_threads, notable_moments "
+        "FROM mission_outcomes ORDER BY completed_at DESC, id DESC LIMIT %s",
+        (limit,),
+    ):
+        bits = [
+            row.get("mission_title"),
+            row.get("result"),
+            row.get("key_decisions"),
+            row.get("loose_threads"),
+            row.get("notable_moments"),
+        ]
+        outcomes.append(_trim(" | ".join(str(b) for b in bits if b)))
+
+    recent_titles = [
+        _trim(row.get("title"), 90)
+        for row in _rows("SELECT title FROM missions ORDER BY id DESC LIMIT 18")
+        if row.get("title")
+    ]
+
+    council_items = []
+    try:
+        # Real rows now, newest first -- `council_rulings` replaced the
+        # global_state JSON blob (archived as council_rulings_archived_json).
+        from src.council_registry import recent_rulings
+        for item in recent_rulings(limit=limit):
+            council_items.append(_trim(" | ".join(
+                str(item.get(k, "")) for k in ("topic", "proposal") if item.get(k)
+            )))
+    except Exception as exc:
+        logger.warning(f"council context unavailable: {exc}")
+
+    lines = ["LIVE WORLD CONTEXT -- use this as cause-and-effect fuel, not decoration:"]
+    if news:
+        lines.append("Recent news:")
+        lines.extend(f"- {n}" for n in news if n)
+    if outcomes:
+        lines.append("Previous mission fallout:")
+        lines.extend(f"- {o}" for o in outcomes if o)
+    if council_items:
+        lines.append("Council decisions / political pressure:")
+        lines.extend(f"- {c}" for c in council_items if c)
+    if recent_titles:
+        lines.append("Recent mission titles to avoid echoing:")
+        lines.extend(f"- {t}" for t in recent_titles if t)
+    lines.append("Butterfly-effect rule: the new public job must visibly answer one of these items through a named person, place, faction, debt, rumor, missing object, or retaliation.")
+    return "\n".join(lines)
 
 
 _TIER_TO_DIFF = {
@@ -246,13 +354,49 @@ def api_status():
     except Exception:
         pipelines = []
 
+    mimir_ok = False
+    try:
+        from src.mimir_client import get_mimir
+        mimir_ok = get_mimir().available
+    except Exception:
+        pass
+
     return jsonify({
         "ollama":  {"ok": ollama["ok"], "busy": ollama["busy"], "reason": ollama["reason"], "model": ollama["model"]},
         "a1111":   {"ok": a1111["ok"], "model": a1111["model"], "busy": a1111["busy"], "progress": a1111["progress"]},
         "discord": {"ok": discord["ok"], "label": discord["label"]},
         "db":      {"ok": db_up},
+        "mimir":   {"ok": mimir_ok},
         "pipelines": {"active": pipelines, "count": len(pipelines)},
     })
+
+
+@app.route("/api/loop-health")
+def api_loop_health():
+    """Per-loop heartbeat verdicts (see src/loop_health.py). Answers 'did the
+    background loops actually run?' — the layer above /api/status's service checks.
+    """
+    try:
+        from src.loop_health import get_loop_health
+        loops = get_loop_health()
+    except Exception as e:
+        return jsonify({"loops": [], "error": str(e)})
+    summary = {"ok": 0, "overdue": 0, "failing": 0, "never_ran": 0}
+    for row in loops:
+        if row["status"] == "ok":
+            summary["ok"] += 1
+        elif row["status"] == "overdue":
+            summary["overdue"] += 1
+        elif row["status"] == "failing":
+            summary["failing"] += 1
+        elif row["status"] == "never-ran":
+            summary["never_ran"] += 1
+    worst = "ok"
+    if summary["never_ran"] or summary["overdue"]:
+        worst = "alert"
+    elif summary["failing"]:
+        worst = "warn"
+    return jsonify({"loops": loops, "summary": summary, "worst": worst})
 
 
 # ---------------------------------------------------------------------------
@@ -368,21 +512,38 @@ def api_missions():
             f"SELECT * FROM missions {where} ORDER BY created_at DESC LIMIT %s",
             (*params, limit),
         ) or []
-        # For completed/failed missions, join debrief outcomes by title
+        # For completed/failed missions, join debrief outcomes — prefer mission_id over title
         if rows and tab in ("completed", "failed", "all"):
+            ids = [r["id"] for r in rows if r.get("id")]
             titles = [r.get("title", "") for r in rows if r.get("title")]
-            if titles:
-                placeholders = ",".join(["%s"] * len(titles))
-                outcome_rows = raw_query(
-                    f"SELECT mission_title, result, completed_by, completed_at, "
+            outcome_map: dict = {}  # keyed by mission_id (int) or title (str)
+            if ids:
+                id_ph = ",".join(["%s"] * len(ids))
+                id_rows = raw_query(
+                    f"SELECT mission_id, mission_title, result, completed_by, completed_at, "
                     f"npcs_killed, key_decisions, location_changes, loose_threads, notable_moments "
-                    f"FROM mission_outcomes WHERE mission_title IN ({placeholders}) "
+                    f"FROM mission_outcomes WHERE mission_id IN ({id_ph}) "
                     f"ORDER BY created_at DESC",
-                    tuple(titles),
+                    tuple(ids),
                 ) or []
-                outcome_map = {o["mission_title"]: o for o in outcome_rows}
-                for r in rows:
-                    r["_outcome"] = outcome_map.get(r.get("title", ""), {})
+                for o in id_rows:
+                    outcome_map[o["mission_id"]] = o
+            if titles:
+                covered_titles = {o["mission_title"] for o in outcome_map.values()}
+                remaining = [t for t in titles if t not in covered_titles]
+                if remaining:
+                    t_ph = ",".join(["%s"] * len(remaining))
+                    t_rows = raw_query(
+                        f"SELECT mission_title, result, completed_by, completed_at, "
+                        f"npcs_killed, key_decisions, location_changes, loose_threads, notable_moments "
+                        f"FROM mission_outcomes WHERE mission_id IS NULL AND mission_title IN ({t_ph}) "
+                        f"ORDER BY created_at DESC",
+                        tuple(remaining),
+                    ) or []
+                    for o in t_rows:
+                        outcome_map[o["mission_title"]] = o
+            for r in rows:
+                r["_outcome"] = outcome_map.get(r["id"]) or outcome_map.get(r.get("title", ""), {})
         results = [_serialize_mission(r) for r in rows]
         return jsonify({"missions": results, "count": len(results)})
     except Exception as e:
@@ -398,12 +559,13 @@ def api_mission_detail(mission_id: int):
             return jsonify({"error": "not found"}), 404
         row = rows[0]
         title = row.get("title", "")
-        if title:
+        if title or mission_id:
             outcome_rows = raw_query(
                 "SELECT result, completed_by, completed_at, npcs_killed, key_decisions, "
                 "location_changes, loose_threads, notable_moments "
-                "FROM mission_outcomes WHERE mission_title = %s ORDER BY created_at DESC LIMIT 1",
-                (title,),
+                "FROM mission_outcomes WHERE mission_id = %s OR (mission_id IS NULL AND mission_title = %s) "
+                "ORDER BY (mission_id IS NOT NULL) DESC, created_at DESC LIMIT 1",
+                (mission_id, title),
             ) or []
             row["_outcome"] = outcome_rows[0] if outcome_rows else {}
         return jsonify({"mission": _serialize_mission(row), "ok": True})
@@ -423,7 +585,7 @@ def api_claim_mission():
         return jsonify({"error": "mission_id required"}), 400
 
     try:
-        from src.db_api import raw_query, get_global_state, set_global_state
+        from src.db_api import enqueue_dashboard_claim_job, raw_query, set_global_state
 
         rows = raw_query("SELECT id, title, status, message_id FROM missions WHERE id = %s", (mission_id,))
         if not rows:
@@ -440,23 +602,89 @@ def api_claim_mission():
         # so it must perform the claim notice, board-message deletion, DM buttons,
         # and module-generation handoff. The dashboard must not fake a bot
         # reaction or mark the row claimed before that path runs.
-        queue = get_global_state("dashboard_claim_queue") or []
-        if not isinstance(queue, list):
-            queue = []
-        entry = {"mission_id": int(mission_id), "claimer": "DM Dashboard"}
-        if not any(item.get("mission_id") == int(mission_id) for item in queue):
-            queue.append(entry)
-            set_global_state("dashboard_claim_queue", queue)
+        job_id = enqueue_dashboard_claim_job(
+            int(mission_id),
+            claimer="DM Dashboard",
+            title=rows[0].get("title", "Unknown Mission"),
+        )
+        set_global_state(f"dashboard_claim_status:{int(mission_id)}", {
+            "state": "queued",
+            "mission_id": int(mission_id),
+            "job_id": job_id,
+            "title": rows[0].get("title", "Unknown Mission"),
+            "message": "Queued for Discord bot handoff",
+            "updated_at": datetime.utcnow().isoformat(),
+        })
 
-        return jsonify({"ok": True, "queued": True, "position": len(queue), "handoff": "discord_bot"})
+        return jsonify({"ok": True, "queued": True, "job_id": job_id, "handoff": "discord_bot"})
 
     except Exception as e:
         logger.error(f"api_claim_mission error: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/claim-mission-status/<int:mission_id>")
+def api_claim_mission_status(mission_id: int):
+    """Return dashboard-visible claim/module generation progress for one mission."""
+    if _is_external() and not _pin_ok():
+        return jsonify({"error": "PIN required.", "pin_required": True}), 403
+
+    try:
+        from src.db_api import (
+            get_latest_dashboard_claim_job,
+            get_latest_module_generation_job,
+            get_global_state,
+            raw_query,
+        )
+
+        status = get_global_state(f"dashboard_claim_status:{mission_id}") or {}
+        claim_job = get_latest_dashboard_claim_job(mission_id)
+        module_job = get_latest_module_generation_job(mission_id)
+        if claim_job:
+            status.setdefault("job_id", claim_job.get("id"))
+            status["claim_job_status"] = claim_job.get("status")
+            if claim_job.get("status") == "failed" and status.get("state") not in ("failed", "complete"):
+                status["state"] = "failed"
+                status["message"] = claim_job.get("last_error") or "Claim handoff failed"
+        if module_job:
+            status["module_job_id"] = module_job.get("id")
+            status["module_job_status"] = module_job.get("status")
+            if module_job.get("status") == "processing" and status.get("state") not in ("failed", "complete"):
+                status["state"] = "generating"
+                status["message"] = "Module generation is running"
+            elif module_job.get("status") == "queued" and status.get("state") not in ("failed", "complete", "generating"):
+                status["state"] = "module_queued"
+                status["message"] = "Module generation is queued"
+            elif module_job.get("status") == "failed" and status.get("state") != "complete":
+                status["state"] = "failed"
+                status["message"] = module_job.get("last_error") or "Module generation failed"
+        rows = raw_query(
+            "SELECT id, title, status, module_slug FROM missions WHERE id = %s",
+            (mission_id,),
+        ) or []
+        if rows:
+            row = rows[0]
+            status.setdefault("mission_id", mission_id)
+            status.setdefault("title", row.get("title", "Unknown Mission"))
+            status["db_status"] = row.get("status")
+            status["module_slug"] = row.get("module_slug") or ""
+            if row.get("module_slug") and status.get("state") not in ("failed", "complete"):
+                status["state"] = "complete"
+                status["message"] = "Module is ready"
+        elif not status:
+            return jsonify({"error": "Mission not found"}), 404
+
+        status.setdefault("state", "unknown")
+        return jsonify({"ok": True, "status": status})
+    except Exception as e:
+        logger.error(f"api_claim_mission_status error: {e}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/drafts", methods=["POST"])
 def api_save_draft():
+    if _is_external() and not _pin_ok():
+        return jsonify({"ok": False, "error": "PIN required"}), 403
     try:
         from src.db_api import db
         body   = request.get_json(force=True) or {}
@@ -674,11 +902,20 @@ def _serialize_npc(r: dict) -> dict:
     level = stats.get("level") or data.get("level") or 0
 
     appearance = _pick_text(data.get("appearance"), app_data.get("appearance"), app_data.get("physical"), r.get("description"))
-    motivation = _pick_text(data.get("motivation"), app_data.get("motivation"))
-    relationships = _pick_text(data.get("relationships"), app_data.get("relationships"))
-    secret = _pick_text(data.get("secret"), app_data.get("secret"))
-    oracle_notes = _pick_text(data.get("oracle_notes"), app_data.get("oracle_notes"))
-    history = data.get("history") if isinstance(data.get("history"), list) else []
+    motivation    = _pick_text(r.get("motivation"),    data.get("motivation"),    app_data.get("motivation"))
+    relationships = _pick_text(r.get("relationships"), data.get("relationships"), app_data.get("relationships"))
+    secret        = _pick_text(r.get("secret"),        data.get("secret"),        app_data.get("secret"))
+    oracle_notes  = _pick_text(r.get("oracle_notes"),  data.get("oracle_notes"),  app_data.get("oracle_notes"))
+    # history lives in npc_history table — fetch from DB using the row id
+    _npc_db_id = r.get("id")
+    if _npc_db_id:
+        try:
+            from src.db_api import get_npc_history as _get_hist
+            history = [h["body"] for h in _get_hist(int(_npc_db_id), limit=30)]
+        except Exception:
+            history = []
+    else:
+        history = []
     public_notes = [piece for piece in [_short_text(appearance, 280)] if piece]
     if not public_notes and history:
         public_notes.append(_short_text(history[-1], 220))
@@ -689,6 +926,7 @@ def _serialize_npc(r: dict) -> dict:
     image_ref = _latest_ref_image("npcs", name, r.get("profile_image_path"))
     alt_image_ref = _latest_ref_image("npcs_alt", name, r.get("alt_profile_image_path"))
     image_refs = _ref_images("npcs", name, r.get("profile_image_path"))
+    action_image_refs = image_refs[1:]
     alt_image_refs = _ref_images("npcs_alt", name, r.get("alt_profile_image_path"))
 
     return {
@@ -701,12 +939,13 @@ def _serialize_npc(r: dict) -> dict:
         "species": species,
         "class_name": class_name,
         "level": level,
-        "rank": _pick_text(data.get("rank"), app_data.get("rank")),
+        "rank": _pick_text(r.get("rank"), data.get("rank"), app_data.get("rank")),
         "age": _pick_text(data.get("age"), app_data.get("age")),
         "style": _pick_text(data.get("style"), app_data.get("style")),
         "home_district": _pick_text(data.get("home_district")),
         "profile_image_url": image_ref.get("url", ""),
         "profile_image_urls": [ref.get("url") for ref in image_refs if ref.get("url")],
+        "action_image_urls": [ref.get("url") for ref in action_image_refs if ref.get("url")],
         "profile_image_ref_path": image_ref.get("ref_path", ""),
         "profile_image_missing": image_ref.get("missing", False),
         "profile_image_updated_at": str(image_ref.get("updated_at") or r.get("profile_image_updated_at") or ""),
@@ -715,7 +954,7 @@ def _serialize_npc(r: dict) -> dict:
         "alt_profile_image_ref_path": alt_image_ref.get("ref_path", ""),
         "alt_profile_image_missing": alt_image_ref.get("missing", False),
         "alt_profile_image_updated_at": str(alt_image_ref.get("updated_at") or r.get("alt_profile_image_updated_at") or ""),
-        "quote": _npc_quote({**data, "name": name, "faction": faction, "role": role}, stats),
+        "quote": _npc_quote({**data, "name": name, "faction": faction, "role": role, "quote": r.get("quote") or data.get("quote")}, stats),
         "bio": public_notes,
         "stats": {
             "ac": stats.get("AC"),
@@ -729,8 +968,9 @@ def _serialize_npc(r: dict) -> dict:
         "equipment": gear,
         "motivation": motivation,
         "relationships": relationships,
-        "secret": secret,
-        "oracle_notes": oracle_notes,
+        # DM-only: blank for internet visitors (players).
+        "secret": "" if _is_external() else secret,
+        "oracle_notes": "" if _is_external() else oracle_notes,
         "statblock": {
             "speed":     stats.get("speed"),
             "skills":    stats.get("skills") or {},
@@ -743,6 +983,7 @@ def _serialize_npc(r: dict) -> dict:
             "actions":   stats.get("actions") or [],
         },
         "mimir_id": _pick_text(data.get("mimir_id")),
+        "history": history,
         "updated_at": str(r.get("updated_at") or ""),
     }
 
@@ -1092,17 +1333,27 @@ def api_factions():
         rows = raw_query(
             "SELECT faction_name, reputation_score, tier, leader, description FROM faction_reputation ORDER BY reputation_score DESC"
         ) or []
-        rep_map = {r["faction_name"]: r for r in rows}
+        seen: set = set()
         result = []
-        for f in FACTIONS:
-            rep = rep_map.get(f, {})
+        for r in rows:
+            name = (r.get("faction_name") or "").strip()
+            # Skip bracketed alias rows, slash-alias variants, and Unknown
+            if not name or name.startswith("[") or " / " in name or name == "Unknown":
+                continue
+            if name in seen:
+                continue
+            seen.add(name)
             result.append({
-                "name":        f,
-                "score":       rep.get("reputation_score", 0),
-                "tier":        rep.get("tier", "neutral"),
-                "leader":      rep.get("leader", ""),
-                "description": rep.get("description", ""),
+                "name":        name,
+                "score":       r.get("reputation_score", 0),
+                "tier":        r.get("tier", "neutral"),
+                "leader":      r.get("leader", ""),
+                "description": r.get("description", ""),
             })
+        # Append hardcoded factions that aren't in DB at all (intentional extras)
+        for f in FACTIONS:
+            if f not in seen:
+                result.append({"name": f, "score": 0, "tier": "neutral", "leader": "", "description": ""})
         return jsonify({"factions": result})
     except Exception as e:
         return jsonify({"factions": [{"name": f} for f in FACTIONS], "error": str(e)})
@@ -1147,24 +1398,177 @@ def api_bulletins():
 # /api/generate-mission — generate a mission via the mission builder
 # ---------------------------------------------------------------------------
 
+def _is_loopback() -> bool:
+    import ipaddress
+    try:
+        return ipaddress.ip_address(request.remote_addr or "").is_loopback
+    except ValueError:
+        return False
+
+
+def _trusted_lan() -> bool:
+    """DASHBOARD_TRUSTED_NETS (e.g. 192.168.1.0/24) lets LAN devices act without the PIN."""
+    import ipaddress
+    nets = [n.strip() for n in os.getenv("DASHBOARD_TRUSTED_NETS", "").split(",") if n.strip()]
+    try:
+        addr = ipaddress.ip_address(request.remote_addr or "")
+        return any(addr in ipaddress.ip_network(n, strict=False) for n in nets)
+    except ValueError:
+        return False
+
+
 def _is_external():
-    """True when request arrives via Cloudflare tunnel (has CF-Ray header)."""
-    return bool(request.headers.get("CF-Ray") or request.headers.get("Cf-Ray"))
+    """True unless the request comes straight from this PC (or a trusted LAN).
+
+    Cloudflare tunnel requests (CF-Ray) count as external even though cloudflared
+    connects from 127.0.0.1. So do other LAN devices: the server listens on
+    0.0.0.0, and anyone on the Wi-Fi used to get PIN-free write access.
+    """
+    if request.headers.get("CF-Ray") or request.headers.get("Cf-Ray"):
+        return True
+    return not (_is_loopback() or _trusted_lan())
+
+
+_PIN_COOKIE = "tb_pin"
+
+
+def _pin_cookie_hours() -> float:
+    return float(os.getenv("DASHBOARD_PIN_COOKIE_HOURS", "7"))
+
+
+def _pin_cookie_sig(expected: str, issued: int) -> str:
+    """HMAC of the issue time, keyed from the PIN: changing the PIN voids every cookie."""
+    import hashlib
+    import hmac
+    key = hashlib.sha256(f"towerbot-pin-cookie:{expected}".encode()).digest()
+    return hmac.new(key, str(issued).encode(), hashlib.sha256).hexdigest()
+
+
+def _pin_cookie_ok(expected: str) -> bool:
+    import hmac
+    import time
+    issued, _, sig = request.cookies.get(_PIN_COOKIE, "").partition(".")
+    if not issued.isdigit():
+        return False
+    age = time.time() - int(issued)
+    if age < -60 or age > _pin_cookie_hours() * 3600:
+        return False
+    return hmac.compare_digest(sig, _pin_cookie_sig(expected, int(issued)))
 
 
 def _pin_ok(data: dict | None = None) -> bool:
-    """Validate the dashboard action PIN for external requests."""
-    expected = os.getenv("DASHBOARD_EXTERNAL_PIN", "86753").strip()
+    """Validate the dashboard action PIN for external (Cloudflare tunnel) requests.
+
+    Fail-CLOSED: if no DASHBOARD_EXTERNAL_PIN is configured, external actions are
+    DENIED. (The old code fell back to a hardcoded default that ended up in the
+    public repo, and an empty PIN silently allowed every external action.)
+    Requests from this PC (and DASHBOARD_TRUSTED_NETS) never reach here — _is_external()
+    is False for them; other LAN devices need the PIN like tunnel visitors.
+
+    A correct PIN also sets a signed tb_pin cookie (DASHBOARD_PIN_COOKIE_HOURS, default
+    7) so players don't retype it; the cookie alone is accepted until it expires.
+    """
+    import hmac
+    expected = os.getenv("DASHBOARD_EXTERNAL_PIN", "").strip()
     if not expected:
-        return True
+        logger.warning("Dashboard external action denied: DASHBOARD_EXTERNAL_PIN not set")
+        return False
     data = data or {}
-    supplied = (
-        data.get("pin")
-        or request.headers.get("X-Dashboard-Pin")
-        or request.args.get("pin")
-        or ""
+    # Body or header only. A ?pin= query string lands in access logs and history.
+    supplied = data.get("pin") or request.headers.get("X-Dashboard-Pin") or ""
+    if supplied:
+        ip, now = _client_ip(), time.time()
+        if _pin_locked(ip, now):
+            # A valid cookie still works; only fresh PIN guesses are refused.
+            g.pin_locked = True
+            logger.warning(f"Dashboard PIN attempt refused: {ip} is locked out")
+            return _pin_cookie_ok(expected)
+        if hmac.compare_digest(str(supplied).strip(), expected):
+            if not _pin_cookie_ok(expected):
+                g.issue_pin_cookie = expected
+            return True
+        _record_pin_failure(ip, now)
+    return _pin_cookie_ok(expected)
+
+
+# PIN brute-force guard. The PIN is 6 digits and the dashboard is on the internet:
+# an address gets PIN_MAX_FAILS wrong guesses per PIN_FAIL_WINDOW, and all addresses
+# together PIN_GLOBAL_MAX per hour (stops guessing spread across many addresses).
+PIN_MAX_FAILS = 5
+PIN_FAIL_WINDOW = 15 * 60
+PIN_GLOBAL_MAX = 100
+_pin_fail_lock = threading.Lock()
+_pin_failures: dict[str, list[float]] = {}
+_pin_global_failures: list[float] = []
+
+
+def _client_ip() -> str:
+    """The visitor's address: Cloudflare's CF-Connecting-IP for tunnel requests.
+
+    Only cloudflared (on this PC) may supply it; a LAN device could fake the header
+    to dodge the per-address PIN lockout.
+    """
+    if _is_loopback() and (request.headers.get("CF-Ray") or request.headers.get("Cf-Ray")):
+        return request.headers.get("CF-Connecting-IP") or request.remote_addr or "?"
+    return request.remote_addr or "?"
+
+
+def _pin_locked(ip: str, now: float) -> bool:
+    with _pin_fail_lock:
+        recent = [t for t in _pin_failures.get(ip, []) if now - t < PIN_FAIL_WINDOW]
+        if recent:
+            _pin_failures[ip] = recent
+        else:
+            _pin_failures.pop(ip, None)
+        _pin_global_failures[:] = [t for t in _pin_global_failures if now - t < 3600]
+        return len(recent) >= PIN_MAX_FAILS or len(_pin_global_failures) >= PIN_GLOBAL_MAX
+
+
+def _record_pin_failure(ip: str, now: float) -> None:
+    with _pin_fail_lock:
+        _pin_failures.setdefault(ip, []).append(now)
+        _pin_global_failures.append(now)
+        n = len(_pin_failures[ip])
+    logger.warning(f"Dashboard wrong PIN from {ip} ({n} in the last {PIN_FAIL_WINDOW // 60} min)")
+
+
+# after_request hooks run in reverse order of registration: _access_log is
+# registered first so it runs after _pin_lockout_response and logs the final status.
+@app.after_request
+def _access_log(response):
+    # waitress logs no requests. Same line format Flask's dev server used; the path
+    # only, never the query string.
+    sys.stderr.write(
+        f'{_client_ip()} - - [{datetime.now():%d/%b/%Y %H:%M:%S}] '
+        f'"{request.method} {request.path} HTTP/1.1" {response.status_code} -\n'
     )
-    return str(supplied).strip() == expected
+    return response
+
+
+@app.after_request
+def _pin_lockout_response(response):
+    if g.pop("pin_locked", False) and response.status_code == 403:
+        response = jsonify({
+            "ok": False,
+            "error": f"Too many wrong PINs. Try again in {PIN_FAIL_WINDOW // 60} minutes.",
+            "pin_locked": True,
+        })
+        response.status_code = 429
+    return response
+
+
+@app.after_request
+def _set_pin_cookie(response):
+    expected = g.pop("issue_pin_cookie", None)
+    if expected:
+        import time
+        issued = int(time.time())
+        response.set_cookie(
+            _PIN_COOKIE, f"{issued}.{_pin_cookie_sig(expected, issued)}",
+            max_age=int(_pin_cookie_hours() * 3600),
+            httponly=True, secure=True, samesite="Strict", path="/",
+        )
+    return response
 
 
 @app.route("/api/view-mode")
@@ -1175,6 +1579,8 @@ def api_view_mode():
 @app.route("/api/log-bug", methods=["POST"])
 def api_log_bug():
     """Append a web-UI error entry to buglog.md."""
+    if _is_external() and not _pin_ok():
+        return jsonify({"ok": False, "error": "PIN required"}), 403
     data    = request.get_json(force=True) or {}
     message = (data.get("message") or "").strip()
     context = (data.get("context") or "").strip()
@@ -1215,7 +1621,14 @@ def api_generate_mission():
 
     import asyncio
     import concurrent.futures
-    from src.mission_board import _LORE, _build_npc_context, _load_area_context_block
+    from src.mission_board import (
+        _LORE,
+        _build_npc_context,
+        _load_area_context_block,
+        _load_missions,
+        _normalise_rotation_faction,
+        _pick_rotation_faction,
+    )
 
     data         = request.get_json(force=True) or {}
     faction      = (data.get("faction") or "").strip()
@@ -1234,10 +1647,13 @@ def api_generate_mission():
         from src.mission_builder.locations import find_location_for_mission, build_location_context
         from src.agents.kimi_agent import KimiAgent
 
-        location_name, _ = find_location_for_mission(faction=faction or None, tier=tier)
+        requested_faction = faction
+        rotation_faction = _pick_rotation_faction(_load_missions()) if not requested_faction else requested_faction
+        location_name, _ = find_location_for_mission(faction=rotation_faction or None, tier=tier)
         location_ctx  = build_location_context(location_name)
         npc_block     = _build_npc_context()
         area_block    = _load_area_context_block()
+        world_context = _mission_generation_context_block()
 
         brief_section    = f"\nDM BRIEF — write the mission from this seed:\n{dm_brief}\n" if dm_brief else ""
         title_section    = f"\nTitle seed (use as inspiration, rewrite to match rules): {title_seed}\n" if title_seed else ""
@@ -1255,11 +1671,13 @@ def api_generate_mission():
 {npc_block}
 {area_block}
 
+{world_context}
+
 ---
 You are the Undercity mission board. Generate ONE mission contract posting.
 
 MISSION PARAMETERS:
-- Faction: {faction or "any appropriate faction"}
+- Faction: {rotation_faction}
 - Mission type: {mission_type}
 - Tier: {tier} (difficulty {difficulty}/10 — {_difficulty_to_rank(difficulty)} rank)
 - Location area: {location_name}
@@ -1293,6 +1711,8 @@ SURFACE-LEVEL BULLETIN RULE:
 
 TITLE RULES:
 - Maximum 6 words. Must contain at least one proper noun: a district name, street, NPC name, guild, or specific object.
+- Title must feel like a case file, public incident, debt marker, named route, named victim, named venue, or named object from the live context. Avoid mythic fantasy abstraction.
+- Do not reuse the rhythm, nouns, or symbols of any recent title listed in LIVE WORLD CONTEXT. Especially avoid more crowns, relics, plows, generic ledgers, generic shadows, or generic secrets unless the exact object/person appears in live context.
 - STRUCTURAL VARIETY — each title should use one of these patterns (vary them, do not always use "The [Adj] [Noun]"):
     PERSON/PLACE: "Dust Market Strangler", "Kaelth's Missing Invoice", "Thorn Quarter Body Count"
     STATE + LOCATION: "Fungal Bloom at the Pillar", "Dead Warden, Cobbleway North"
@@ -1300,12 +1720,14 @@ TITLE RULES:
     COUNT/NUMBER: "Warden's Forge Missing Three", "Four Vials, One Chemist"
     POSSESSIVE + EVENT: "Glass Sigil's Vanished Courier", "Iron Fang's Unpaid Debt"
     IMPERATIVE/JOB: "Recover the Pillar Mosaic", "Find Who Lit the Pyre"
+- Good context-built title examples: "Mira Kaelth Owes Hearthstone", "Third Bell at Neon Row", "Find Havel's Missing Witness", "Iron Fang Audit Night", "Courier Down, Cobbleway East"
 - BANNED patterns: "The [Adjective] [Abstract Noun]" — no "The Silent X", "The Dark X", "The Burning X", "The Smoldering X", "The Hollow X"
-- BANNED words in titles: Harvest, Shadow, Shadows, Darkness, Silence, Reckoning, Unraveling, Corruption, Awakening, Legacy, Revelation, Convergence, Resonance, Void, Abyss, Storm, Tide, Forgotten, Ancient, Flame, Crimson, Obsidian (unless it IS the Obsidian Lotus faction name)
+- BANNED words in titles unless they are exact live-context proper nouns: Crown, Crowns, Relic, Relics, Plow, Plows, Harvest, Shadow, Shadows, Darkness, Silence, Reckoning, Unraveling, Corruption, Awakening, Legacy, Revelation, Convergence, Resonance, Void, Abyss, Storm, Tide, Forgotten, Ancient, Flame, Crimson, Obsidian (unless it IS the Obsidian Lotus faction name)
 - BANNED structure: do not start with "The" unless followed immediately by a proper noun ("The Pillar" OK, "The Burning Secret" not OK)
 
 PROSE RULES:
 - Noir city dispatch. Every sentence names a specific place, person, or thing.
+- The posting must be contextually built from live news, previous mission fallout, council decisions, or the DM brief. Mention at least one named consequence chain without exposing hidden module truth.
 - Keep the public bulletin short. It should tease the job, not explain it.
 - SENSORY BEAT IS OPTIONAL and must stay public-facing:
     GOOD: "The archive still smells of burnt parchment — someone left scrolls charred at the edges."
@@ -1317,7 +1739,7 @@ PROSE RULES:
 RULES:
 - Use one listed NPC as contact or antagonist. Do NOT invent faction leaders.
 - Tier label (use exactly one): local, patrol, standard, investigation, rift, dungeon, major, inter-guild, high-stakes, epic, divine, tower
-- If Mission type is Heist, the faction must be a shady sponsor such as Obsidian Lotus, Iron Fang Consortium, Glass Sigil, Argent Blades, Serpent Choir, or Brother Thane's Cult.
+- If Mission type is Heist, make the target, handler, fence, or hidden beneficiary shady if needed; do not change the posting faction away from {rotation_faction}.
 - If Mission type is Strange Occurrences, the coroner's office, death registry, morgue, cemetery authority, or a worried civic/family contact should usually be involved; sketchy guild sponsors are rare.
 - If Mission type is Assault, the target is a fixed position and the public goal is to take, seize, or breach that position.
 - If Mission type is Infestation, the public post should name the visible spread, nest, or signs without revealing the hidden source.
@@ -1326,28 +1748,25 @@ RULES:
 - Rewards within hard limits. No Kharma over 1200.
 - No preamble. No sign-off. Mission post only."""
 
-        # Run async agent in a fresh event loop via thread executor to avoid Flask loop conflicts.
-        # IMPORTANT: src/ollama_queue.py creates asyncio.Lock objects at module level, so they
-        # are bound to whichever event loop was current at import time.  We must rebind them to
-        # the new loop before calling any code that uses them, otherwise asyncio raises
-        # "Lock is bound to a different event loop".
-        def _run_agent():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+        # The agent must run on the bot's event loop: the GPU queue it waits in
+        # (src/gpu_queue.py) belongs to that loop and is not thread-safe. Only a
+        # dashboard started without the bot gets a private loop.
+        async def _agent_call():
+            from src.gpu_queue import mark_player_facing
+            mark_player_facing()               # someone is waiting on the dashboard
+            agent = KimiAgent()
             try:
-                import src.ollama_queue as _oq
-                _oq._lock       = asyncio.Lock()
-                _oq._quick_lock = asyncio.Lock()
-                agent = KimiAgent()
-                resp  = loop.run_until_complete(agent.complete(prompt=prompt, temperature=0.88))
-                loop.run_until_complete(agent.close())
-                return resp
+                return await agent.complete(prompt=prompt, temperature=0.88)
             finally:
-                loop.close()
+                await agent.close()
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            future   = ex.submit(_run_agent)
-            response = future.result(timeout=600)
+        from src.gpu_queue import main_loop
+        bot_loop = main_loop()
+        if bot_loop is not None:
+            response = asyncio.run_coroutine_threadsafe(_agent_call(), bot_loop).result(timeout=600)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                response = ex.submit(asyncio.run, _agent_call()).result(timeout=600)
 
         if not response.success:
             return jsonify({"error": response.error or "Agent returned no content"}), 500
@@ -1373,11 +1792,17 @@ RULES:
         fac_parsed  = raw_title.split("—")[0].strip() if "—" in raw_title else faction
         title_final = raw_title.split("—")[-1].strip() if raw_title else "Unknown"
         type_parsed = type_m.group(1).strip().rstrip("|").strip() if type_m else mission_type
+        faction_final = requested_faction or _normalise_rotation_faction(fac_parsed)
+        if faction_final != rotation_faction:
+            logger.warning(
+                f"dashboard generate-mission: faction override '{faction_final}' -> '{rotation_faction}'"
+            )
+            faction_final = rotation_faction
 
         tier_val = tier_m.group(1).strip() if tier_m else tier
         mission_data = {
             "title":    title_final,
-            "faction":  faction or fac_parsed,
+            "faction":  faction_final,
             "type":     type_parsed,
             "tier":     tier_val,
             "reward":   reward_m.group(1).strip() if reward_m else "",
@@ -1395,7 +1820,7 @@ RULES:
             import json as _json
             mj = _json.dumps({
                 "title":         title_final,
-                "faction":       faction or fac_parsed,
+                "faction":       faction_final,
                 "tier":          tier_val,
                 "difficulty":    difficulty,
                 "difficulty_rating": difficulty,
@@ -1415,7 +1840,7 @@ RULES:
             })
             mission_id = _db.insert("missions", {
                 "title":        title_final,
-                "faction":      faction or fac_parsed,
+                "faction":      faction_final,
                 "tier":         tier_val,
                 "difficulty":   str(difficulty),
                 "status":       "active",
@@ -1595,25 +2020,51 @@ def api_complete_mission():
     Also flips missions.status to 'completed' or 'failed'.
     Works from both localhost and Cloudflare tunnel.
     """
-    data = request.get_json(force=True) or {}
+    data   = request.get_json(force=True) or {}
+    if _is_external() and not _pin_ok(data):
+        return jsonify({"ok": False, "error": "PIN required"}), 403
     title  = (data.get("mission_title") or "").strip()
     mid    = data.get("mission_id")
     result = data.get("result", "completed")
     if result not in ("completed", "failed"):
         result = "completed"
 
-    if not title:
-        return jsonify({"ok": False, "error": "mission_title required"}), 400
+    if not mid and not title:
+        return jsonify({"ok": False, "error": "mission_id required"}), 400
 
     try:
         from src.db_api import raw_query, raw_execute, db
         from datetime import datetime
 
-        # Write to mission_outcomes
-        existing = raw_query(
-            "SELECT id FROM mission_outcomes WHERE mission_title = %s LIMIT 1", (title,)
-        )
+        # Resolve mission by id first (preferred), fall back to title only if no id
+        mission_row = None
+        if mid:
+            rows = raw_query(
+                "SELECT id, title, status FROM missions WHERE id=%s LIMIT 1", (int(mid),)
+            )
+            if rows:
+                mission_row = rows[0]
+                title = mission_row["title"]
+        if not mission_row and title:
+            # Title fallback: require exactly one match to avoid wrong-row writes
+            rows = raw_query(
+                "SELECT id, title, status FROM missions WHERE title=%s", (title,)
+            )
+            if len(rows) == 1:
+                mission_row = rows[0]
+                mid = mission_row["id"]
+            elif len(rows) > 1:
+                return jsonify({
+                    "ok": False,
+                    "error": f"Ambiguous title — {len(rows)} missions match '{title}'. Provide mission_id."
+                }), 409
+
+        if not mission_row:
+            return jsonify({"ok": False, "error": "Mission not found"}), 404
+
+        # Write to mission_outcomes — prefer mission_id identity over title
         outcome_fields = {
+            "mission_id":       int(mid) if mid else None,
             "mission_title":    title,
             "result":           result,
             "completed_by":     (data.get("completed_by") or "").strip(),
@@ -1625,31 +2076,35 @@ def api_complete_mission():
             "notable_moments":  (data.get("notable_moments") or "").strip(),
             "consequences_json": "[]",
         }
-
-        if existing:
-            set_clause = ", ".join(f"{k}=%s" for k in outcome_fields if k != "mission_title")
-            vals = [v for k, v in outcome_fields.items() if k != "mission_title"] + [title]
-            raw_execute(
-                f"UPDATE mission_outcomes SET {set_clause} WHERE mission_title=%s", vals
-            )
-        else:
-            db.insert("mission_outcomes", outcome_fields)
-
-        # Flip mission status in missions table
-        status_val = "completed" if result == "completed" else "failed"
+        # Lookup existing outcome: by mission_id if we have one, else title only for legacy null rows
         if mid:
-            raw_execute(
-                "UPDATE missions SET status=%s WHERE id=%s",
-                (status_val, int(mid)),
+            existing = raw_query(
+                "SELECT id FROM mission_outcomes WHERE mission_id=%s LIMIT 1", (int(mid),)
             )
         else:
-            raw_execute(
-                "UPDATE missions SET status=%s WHERE title=%s",
-                (status_val, title),
+            existing = raw_query(
+                "SELECT id FROM mission_outcomes WHERE mission_id IS NULL AND mission_title=%s LIMIT 1",
+                (title,),
             )
+        if existing:
+            oid = existing[0]["id"]
+            set_clause = ", ".join(f"{k}=%s" for k in outcome_fields if k not in ("mission_id", "mission_title"))
+            vals = [v for k, v in outcome_fields.items() if k not in ("mission_id", "mission_title")] + [oid]
+            raw_execute(f"UPDATE mission_outcomes SET {set_clause} WHERE id=%s", vals)
+            if mid:
+                raw_execute("UPDATE mission_outcomes SET mission_id=%s WHERE id=%s", (int(mid), oid))
+        else:
+            db.insert("mission_outcomes", {k: v for k, v in outcome_fields.items() if v is not None or k != "mission_id"})
 
-        app.logger.info(f"📋 Session debrief submitted: '{title}' → {status_val}")
-        return jsonify({"ok": True, "status": status_val})
+        # Flip mission status by id only — never by title
+        status_val = "completed" if result == "completed" else "failed"
+        raw_execute(
+            "UPDATE missions SET status=%s WHERE id=%s",
+            (status_val, int(mid)),
+        )
+
+        app.logger.info(f"📋 Session debrief submitted: id={mid} '{title}' → {status_val}")
+        return jsonify({"ok": True, "status": status_val, "mission_id": mid})
 
     except Exception as e:
         app.logger.error(f"api_complete_mission error: {e}", exc_info=True)
@@ -1699,7 +2154,11 @@ def api_image_refs():
             ) or []
         for r in rows:
             r["updated_at"] = str(r.get("updated_at", ""))
-            category = "npcs_alt" if r.get("entity_type") == "npc_portrait_alt" else "npcs" if r.get("entity_type") == "npc_portrait" else "locations"
+            category = (
+                "npcs_alt" if r.get("entity_type") == "npc_portrait_alt"
+                else "npcs" if r.get("entity_type") in {"npc_portrait", "npc_portrait_action"}
+                else "locations"
+            )
             versions = _ref_images(category, r.get("entity_name"), r.get("image_path"))
             ref = _latest_ref_image(category, r.get("entity_name"), r.get("image_path"))
             r["image_url"] = ref.get("url", "")
@@ -1721,15 +2180,68 @@ def api_image_refs():
         return jsonify({"image_refs": [], "count": 0, "error": str(e)})
 
 
+_MEDIA_ALLOWED_ROOTS = [
+    PROJECT_ROOT / "campaign_docs" / "image_refs",
+    PROJECT_ROOT / "campaign_docs" / "battle_maps",
+    PROJECT_ROOT / "campaign_docs" / "npc_appearances",
+    PROJECT_ROOT / "generated_modules",
+]
+_MEDIA_ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".html", ".css", ".js", ".json"}
+
+
+# Thumbnail cache: generated images are large PNGs but the dashboard renders
+# most of them at avatar/card size. ?w=<px> serves a disk-cached WEBP thumbnail
+# (snapped to a bucket so the cache stays small). Originals get long browser
+# cache lifetimes because ref images are written with timestamped filenames.
+_THUMB_CACHE_DIR = Path(__file__).resolve().parent / "thumb_cache"
+_THUMB_WIDTHS = (64, 160, 320, 640)
+
+
+def _serve_image_cached(full: Path, max_age: int):
+    """Serve an image with browser caching; optional ?w= thumbnail."""
+    w = request.args.get("w", type=int)
+    if w:
+        w = min(_THUMB_WIDTHS, key=lambda c: abs(c - w))
+        try:
+            import hashlib
+            from PIL import Image
+            st = full.stat()
+            key = hashlib.sha1(f"{full}|{st.st_mtime_ns}|{w}".encode("utf-8")).hexdigest()
+            _THUMB_CACHE_DIR.mkdir(exist_ok=True)
+            thumb = _THUMB_CACHE_DIR / f"{key}.webp"
+            if not thumb.exists():
+                img = Image.open(full)
+                img.thumbnail((w, w * 4))
+                img.save(thumb, "WEBP", quality=80, method=4)
+            # mimetype set explicitly: Windows' mimetypes registry often lacks .webp
+            return send_from_directory(str(_THUMB_CACHE_DIR), thumb.name,
+                                       max_age=30 * 86400, conditional=True,
+                                       mimetype="image/webp")
+        except Exception:
+            pass  # any thumbnail failure falls back to the original
+    return send_from_directory(str(full.parent), full.name,
+                               max_age=max_age, conditional=True)
+
+
 @app.route("/media/project/<path:filename>")
 def serve_project_media(filename: str):
-    """Serve generated project media, limited to files inside this checkout."""
+    """Serve generated project media from approved media directories only."""
     full = (PROJECT_ROOT / filename).resolve()
-    if not _path_within(full, PROJECT_ROOT):
+    # Must stay inside an explicitly approved media root
+    if not any(_path_within(full, root) for root in _MEDIA_ALLOWED_ROOTS):
         return "Access denied", 403
+    # Deny dotfiles regardless of directory
+    if any(part.startswith(".") for part in full.parts):
+        return "Access denied", 403
+    if full.suffix.lower() not in _MEDIA_ALLOWED_EXTS:
+        return "Access denied", 403
+    # Same module rule as /modules/: this route also reaches generated_modules.
+    if _is_external() and _path_within(full, PROJECT_ROOT / "generated_modules") and not _player_may_open(full):
+        return "DM only", 403
     if not full.exists() or not full.is_file():
         return "Media not found", 404
-    return send_from_directory(str(full.parent), full.name)
+    # Ref images have timestamped filenames -> content-addressed, cache long.
+    return _serve_image_cached(full, max_age=7 * 86400)
 
 
 # ---------------------------------------------------------------------------
@@ -1738,6 +2250,9 @@ def serve_project_media(filename: str):
 
 @app.route("/api/logs")
 def api_logs():
+    # DM only: the log holds visitors' IP addresses, Discord IDs and spoilers.
+    if _is_external():
+        return _dm_only_response()
     try:
         limit = min(int(request.args.get("limit", 200)), 1000)
         _HTTP_OK_RE = re.compile(r'"(?:GET|POST|PUT|DELETE|HEAD|OPTIONS) [^"]+" 2\d\d ')
@@ -1844,10 +2359,74 @@ def api_parties():
 
 
 # ---------------------------------------------------------------------------
+# /api/characters + /api/towerbot-world-items — web-only TowerBot wares
+# ---------------------------------------------------------------------------
+
+@app.route("/api/characters")
+def api_characters():
+    if _is_external() and not _pin_ok():
+        return jsonify({"error": "PIN required.", "pin_required": True}), 403
+    try:
+        from src.towerbot_world_shop import list_player_characters_for_shop
+        rows = list_player_characters_for_shop()
+        return jsonify({"characters": rows, "count": len(rows)})
+    except Exception as e:
+        return jsonify({"characters": [], "count": 0, "error": str(e)}), 500
+
+
+@app.route("/api/towerbot-world-items")
+def api_towerbot_world_items():
+    if _is_external() and not _pin_ok():
+        return jsonify({"error": "PIN required.", "pin_required": True}), 403
+    try:
+        from src.towerbot_world_shop import list_active_world_items
+        rows = list_active_world_items()
+        return jsonify({"items": rows, "count": len(rows)})
+    except Exception as e:
+        return jsonify({"items": [], "count": 0, "error": str(e)}), 500
+
+
+@app.route("/api/towerbot-world-items/<int:item_id>/buy", methods=["POST"])
+def api_towerbot_world_item_buy(item_id: int):
+    try:
+        from src.towerbot_world_shop import queue_world_item_purchase
+        body = request.get_json(force=True) or {}
+        if _is_external() and not _pin_ok(body):
+            return jsonify({"ok": False, "error": "PIN required.", "pin_required": True}), 403
+        character_id = int(body.get("character_id") or 0)
+        buyer_note = str(body.get("note") or "").strip()
+        player_name = str(body.get("player_name") or "").strip()
+        result = queue_world_item_purchase(item_id, character_id, buyer_note, player_name=player_name)
+        status = 200 if result.get("ok") else 409
+        return jsonify(result), status
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
 # /api/modules — generated mission module browser
 # ---------------------------------------------------------------------------
 
 MODULES_DIR = PROJECT_ROOT / "generated_modules"
+
+
+# What internet visitors (players) may open in a module. Everything else is DM
+# material: dm_guide (the real situation, NPC secrets), module/session (decision
+# trees, clue web), chart_pack, npcs, novel chapters, and the .zip/.docx/.md/.json
+# exports that bundle them. This PC and DASHBOARD_TRUSTED_NETS see all of it.
+_PLAYER_MODULE_PAGES = {"index.html", "players_guide.html", "maps.html"}
+_PLAYER_MODULE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def _player_may_open(module_file: Path) -> bool:
+    name = module_file.name.lower()
+    if name in _PLAYER_MODULE_PAGES or name == "maps_manifest.json" or name.endswith(".vtt.json"):
+        return True
+    return module_file.suffix.lower() in _PLAYER_MODULE_EXTS
+
+
+def _dm_only_response():
+    return jsonify({"ok": False, "error": "DM only.", "dm_only": True}), 403
 
 
 def _module_meta(module_dir: Path) -> dict:
@@ -1864,6 +2443,7 @@ def _module_meta(module_dir: Path) -> dict:
         meta["files"] = sorted(
             p.name for p in module_dir.iterdir()
             if p.is_file() and p.suffix in (".html", ".md", ".json", ".png", ".zip")
+            and (not _is_external() or _player_may_open(p))
         )
         meta["has_maps"] = (module_dir / "maps").is_dir() and bool(
             list((module_dir / "maps").glob("*.png"))
@@ -1937,9 +2517,10 @@ def module_index(slug: str):
     if index.exists():
         return send_from_directory(str(module_dir), "index.html")
     # Infestation modules may only have module.html — serve it as the landing page
-    fallback = module_dir / "module.html"
+    # (players get their guide instead: module.html is DM material).
+    fallback = module_dir / ("players_guide.html" if _is_external() else "module.html")
     if fallback.exists():
-        return send_from_directory(str(module_dir), "module.html")
+        return send_from_directory(str(module_dir), fallback.name)
     return f"No index.html for module '{safe}'", 404
 
 
@@ -1954,6 +2535,8 @@ def module_file(slug: str, filename: str):
     full = (module_dir / filename).resolve()
     if not _path_within(full, module_dir):
         return "Access denied", 403
+    if _is_external() and not _player_may_open(full):
+        return "DM only", 403
     parent = full.parent
     return send_from_directory(str(parent), full.name)
 
@@ -1996,19 +2579,48 @@ def serve_area_map(filename: str):
         return "Access denied", 403
     if not full.exists():
         return "Map not found", 404
-    return send_from_directory(str(full.parent), full.name)
+    # Area maps can regenerate under the SAME filename -> short max_age, but
+    # conditional requests still return 304 when unchanged.
+    return _serve_image_cached(full, max_age=3600)
 
 
 # ---------------------------------------------------------------------------
 # /api/compendium — Mimir reference browser + document reader
 # ---------------------------------------------------------------------------
 
-def _mimir_run(coro):
-    """Run a Mimir async coroutine synchronously from Flask."""
+def _mimir_run(coro, timeout: float = 8.0):
+    """Run a Mimir coroutine from Flask.
+
+    If the bot's event loop is registered, submits the work there via
+    run_coroutine_threadsafe — this keeps all Mimir asyncio.Lock accesses
+    on a single loop, preventing cross-loop binding errors (F-40).
+    Falls back to a fresh per-request loop when the bot is not running
+    (e.g., standalone dashboard mode).
+    """
     import asyncio
+    import concurrent.futures
+    try:
+        from src.mimir_client import get_bot_loop
+        bot_loop = get_bot_loop()
+    except Exception:
+        bot_loop = None
+
+    if bot_loop and bot_loop.is_running():
+        future = asyncio.run_coroutine_threadsafe(
+            asyncio.wait_for(coro, timeout=timeout), bot_loop
+        )
+        try:
+            return future.result(timeout=timeout + 2)
+        except (concurrent.futures.TimeoutError, asyncio.TimeoutError):
+            future.cancel()
+            raise TimeoutError(f"Mimir call timed out after {timeout}s")
+
+    # Fallback: standalone mode — no bot loop registered
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(coro)
+        return loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout))
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"Mimir call timed out after {timeout}s")
     finally:
         loop.close()
 
@@ -2100,6 +2712,8 @@ def api_compendium_documents():
             return (raw or {}).get("documents", [])
 
         docs = _mimir_run(_list()) or []
+        if _is_external():                       # NPC DM notes are not for players
+            docs = [d for d in docs if d.get("doc_type") != "dm_notes"]
 
         # Build NPC name→faction lookup from MySQL for dm_notes enrichment
         npc_faction: dict = {}
@@ -2185,7 +2799,8 @@ def api_compendium_document(doc_id: str):
             return (raw or {}).get("document", raw)
 
         doc = _mimir_run(_read())
-        if not doc:
+        # Players get the same answer for a DM note as for a missing document.
+        if not doc or (_is_external() and isinstance(doc, dict) and doc.get("doc_type") == "dm_notes"):
             return jsonify({"error": "Document not found"}), 404
         return jsonify({"document": doc})
     except Exception as e:
@@ -2200,4 +2815,4 @@ if __name__ == "__main__":
     port = int(os.getenv("DASHBOARD_PORT", 5000))
     debug = os.getenv("FLASK_DEBUG", "false").lower() == "true"
     print(f"TowerBot Dashboard -> http://localhost:{port}")
-    app.run(host="0.0.0.0", port=port, debug=debug)
+    app.run(host="0.0.0.0", port=port, debug=debug, threaded=True)

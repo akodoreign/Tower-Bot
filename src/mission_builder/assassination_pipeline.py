@@ -26,7 +26,6 @@ from __future__ import annotations
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -34,7 +33,6 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List, Any
 
-import httpx
 
 from src.log import logger
 from src.mission_builder.html_renderer import _faction_color, _CSS, _page
@@ -43,7 +41,6 @@ from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_
 OUTPUT_BASE  = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL    = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +112,63 @@ def _get_security_profile(tier: str) -> Dict:
     }
     key = mapping.get((tier or "standard").lower(), "moderate")
     return SECURITY_PROFILES[key]
+
+
+def _failed_recon_heat(host_faction: str = "") -> Optional[Dict[str, Any]]:
+    """Read non-consuming failed recon that should harden an assassination site."""
+    if not host_faction:
+        return None
+    try:
+        from src.db_api import raw_query
+        rows = raw_query(
+            "SELECT * FROM recon_dossiers WHERE outcome = 'failure' "
+            "AND host_faction = %s ORDER BY created_at DESC LIMIT 1",
+            (host_faction,),
+        ) or []
+    except Exception as exc:
+        logger.debug(f"[ASSASSIN] failed recon lookup skipped: {exc}")
+        return None
+    if not rows:
+        return None
+    row = rows[0]
+    raw = row.get("dossier_json")
+    if isinstance(raw, str):
+        try:
+            row["dossier"] = json.loads(raw)
+        except Exception:
+            row["dossier"] = {}
+    else:
+        row["dossier"] = raw or {}
+    return row
+
+
+def _heighten_security(security: Dict[str, Any], failed_recon: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not failed_recon:
+        return dict(security)
+    hardened = dict(security)
+    hardened["label"] = f"{security.get('label', 'Security')} (Heightened)"
+    hardened["guards"] = f"{security.get('guards', '')}; extra watchers briefed on failed cover identities"
+    hardened["patrol"] = f"{security.get('patrol', '')}; patrol pattern changes after each suspicious approach"
+    hardened["alarm"] = f"{security.get('alarm', '')}; first false credential triggers silent tailing"
+    hardened["escape_heat"] = f"{security.get('escape_heat', '')}; starts one step hotter due to prior failed recon"
+    return hardened
+
+
+def _failed_recon_heat_html(failed_recon: Optional[Dict[str, Any]]) -> str:
+    if not failed_recon:
+        return ""
+    dossier = failed_recon.get("dossier") or {}
+    who = failed_recon.get("party_name") or "a prior crew"
+    venue = failed_recon.get("venue") or dossier.get("venue") or "the mark's security circle"
+    event = failed_recon.get("event_name") or dossier.get("event") or "an earlier infiltration"
+    details = failed_recon.get("details") or "The previous scout failed loudly enough to change procedures."
+    return (
+        f'<div style="background:#fff0e8;border:1px solid #c85320;border-radius:6px;'
+        f'padding:10px 12px;margin:12px 0;font-size:13px;">'
+        f'<strong>Heightened security from failed recon:</strong> {_e(who)} was burned at {_e(venue)} during {_e(event)}. '
+        f'{_e(details)} Guards now challenge repeated surveillance, social covers, and forged access earlier than normal.'
+        f'</div>'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +263,19 @@ def _pick_hit_site(faction: str, tier: str) -> str:
 # Ollama helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "") -> str:
     """Call Ollama via the shared queue with up to 10 retries and backoff."""
     from src.ollama_queue import call_ollama
@@ -222,7 +289,7 @@ async def _ollama(prompt: str, system: str = "") -> str:
         "messages": messages,
         "stream":   False,
         "think":    False,
-        "options":  {"temperature": 0.8, "num_predict": 1200},
+        "options":  {"temperature": 0.8, "num_predict": 1200, "num_ctx": _fit_ctx(system + prompt, 1200)},
     }
 
     max_attempts = 10
@@ -248,7 +315,7 @@ async def _ollama(prompt: str, system: str = "") -> str:
 def _clean_json(raw: str) -> str:
     raw = raw.replace("\x5c\x27", "\x27")
     raw = re.sub(r"['']", "'", raw)
-    raw = re.sub(r"[""]", '"', raw)
+    raw = re.sub('[\u201c\u201d]', '"', raw)
     raw = re.sub(r"[–—]", "-", raw)
     cleaned, in_string, i = [], False, 0
     while i < len(raw):
@@ -566,111 +633,23 @@ No JSON — just the speech text."""
 # A1111 map
 # ---------------------------------------------------------------------------
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[ASSASSIN] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[ASSASSIN] A1111 unavailable after 10 attempts")
-    return False
-
-
 async def _generate_assassination_map(
     hit_site: str,
     target: Dict,
     security: Dict,
     out_dir: Path,
 ) -> Optional[Path]:
-    """One private-interior tactical map informed by the hit site and security profile."""
+    """Select one private-interior tactical map from the battle map library."""
     out = out_dir / "assassination_map.png"
-
-    # Build prompt components
-    site_desc = HIT_SITE_TYPES.get(hit_site, "private interior meeting space")
-    target_name = target.get("target_name", "the target")
-    guard_count = random.randint(*security.get("guard_count", (1, 2)))
-
-    lora_name   = os.getenv("A1111_MAP_LORA_TOWN",    "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers    = os.getenv("A1111_MAP_TOWN_TRIGGERS", "detailed, map, village")
-
-    positive = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        f"Interior Table Map, {site_desc}",
-        "private room floor plan, top-down tactical view",
-        "hidden alcove, servant entrance at back, window with external ledge",
-        "central table obstacle, emergency exit panel, single main doorway",
-        f"{guard_count} guard positions marked, patrol path visible",
-        "shadowed corners, concealment positions, high fantasy cyberpunk fusion",
-        "wealth-stratified materials, opulent but functional",
-    ]))
-
-    negative = "characters, people, isometric, perspective, watermark, text, exterior, outdoor"
-
-    payload = {
-        "prompt":          positive,
-        "negative_prompt": negative,
-        "width":           1024,
-        "height":          1024,
-        "steps":           20,
-        "cfg_scale":       1.0,
-        "sampler_name":    "Euler",
-        "seed":            -1,
-    }
-
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-
-    max_map_attempts = 10
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            from src.news_feed import a1111_lock
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("assassination_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[ASSASSIN] A1111 deferred by resource cop: {decision.reason}")
-                from src.mission_builder.vtt_renderer import save_vtt_battlemap
-                save_vtt_battlemap(out, None, context={"title": target_name, "location": site_desc, "prompt": positive, "kind": "assassination private interior"})
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(out, images[0], context={"title": target_name, "location": site_desc, "prompt": positive, "kind": "assassination private interior"})
-            logger.info(f"[ASSASSIN] Map saved: {out.name}")
-            return out
-        except Exception as e:
-            logger.warning(f"[ASSASSIN] Map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[ASSASSIN] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-
-    # All attempts exhausted — fall back to deterministic
-    logger.error("[ASSASSIN] Map generation failed after 10 attempts — using deterministic fallback")
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    save_vtt_battlemap(out, None, context={"title": target_name, "location": site_desc, "prompt": positive, "kind": "assassination private interior"})
-    logger.info(f"[ASSASSIN] Deterministic VTT map saved: {out.name}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-# HTML helpers
-# ---------------------------------------------------------------------------
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": target.get("faction", "") or target.get("target_faction", "")},
+        out,
+        mission_type="assassination",
+        location_name=target.get("location", "") or target.get("target_location", "") or hit_site,
+        description=f"{hit_site} {target.get('target_name', '')}",
+        map_type="office",
+    )
 
 def _e(s: Any) -> str:
     import html
@@ -727,6 +706,62 @@ def _routine_table(routine: List[Dict]) -> str:
     )
 
 
+def _assassination_methods(base: int) -> List[Dict[str, Any]]:
+    """The ways the hit can go down, each a skill check (with options) plus setup
+    and success/failure. D&D 5.5e (2024) accurate. DCs scale to party level."""
+    return [
+        {"method": "Poison", "dc": base + 1,
+         "skills": "Dexterity (Sleight of Hand) to dose; Poisoner's Kit or Wisdom (Medicine) to prepare",
+         "setup": "Slip a toxin into the mark's food, drink, cup, or gear during the weak window.",
+         "success": "The mark fails a Constitution save away from help; it reads as sudden illness, not murder.",
+         "failure": "Wrong dose or a watchful taster -- the mark is spooked, or the wrong person goes down."},
+        {"method": "Blade in the Dark", "dc": base + 1,
+         "skills": "Dexterity (Stealth) to close unseen; the strike itself while hidden",
+         "setup": "Cross the gap during the blind moment and strike before the mark can react.",
+         "success": "One decisive strike from hiding (Advantage; a rogue's Sneak Attack applies) ends it quietly.",
+         "failure": "A scuffed approach -- the mark cries out and the guards converge."},
+        {"method": "Staged Accident", "dc": base + 2,
+         "skills": "Intelligence (Investigation) to find the weak point; Thieves' Tools or Sleight of Hand to rig it",
+         "setup": "Engineer a death that looks like misfortune -- a loose rail, a faulty lamp, a cut strap.",
+         "success": "No blade, no blame; it reads as an accident and escape heat stays low.",
+         "failure": "The rig is found or fires early -- now it is plainly murder, and the heat climbs."},
+        {"method": "Ranged Shot", "dc": base + 2,
+         "skills": "Dexterity (a ranged weapon); Wisdom (Perception) or Survival to find the perch and the line",
+         "setup": "Take an overwatch position along the routine and wait for the clean line.",
+         "success": "One shot from concealment; you are gone before anyone traces the angle.",
+         "failure": "The shot is blocked or wide -- the mark knows they are hunted and goes to ground."},
+        {"method": "Arcane", "dc": base + 1,
+         "skills": "Intelligence (Arcana) or your spellcasting; Subtle Spell to cast unseen",
+         "setup": "End it with magic -- a quiet spell, a cursed object, a hexed drink.",
+         "success": "Clean and deniable if no one saw the casting (Subtle Spell removes the verbal/somatic tells).",
+         "failure": "A witnessed casting points straight at an arcane killer -- and to magical forensics."},
+    ]
+
+
+def _method_table(methods: List[Dict[str, Any]]) -> str:
+    head = (
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        '<tr>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Method</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Check</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">Setup</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">On Success</th>'
+        '<th style="text-align:left;padding:6px 8px;background:#2a2218;color:#e8dcc8;">On Failure</th>'
+        '</tr>'
+    )
+    rows = "".join(
+        f'<tr style="border-bottom:1px solid #e0d8c0;">'
+        f'<td style="padding:6px 8px;font-weight:bold;vertical-align:top;">{_e(m["method"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;">{_e(m["skills"])} <span style="white-space:nowrap;">(DC {m["dc"]})</span></td>'
+        f'<td style="padding:6px 8px;vertical-align:top;">{_e(m["setup"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;color:#2a6a2a;">{_e(m["success"])}</td>'
+        f'<td style="padding:6px 8px;vertical-align:top;color:#7b1e1e;">{_e(m["failure"])}</td>'
+        f'</tr>'
+        for m in methods
+    )
+    return head + rows + "</table>"
+
+
 def render_assassination_module(
     mission: dict,
     briefing: Dict,
@@ -737,10 +772,30 @@ def render_assassination_module(
     exfil: Dict,
     map_path: Optional[Path],
     out_dir: Path,
+    prior_recon: Optional[dict] = None,
+    failed_recon: Optional[dict] = None,
 ) -> str:
     title   = mission.get("title", "Assassination")
     faction = mission.get("faction", "Independent")
     fc      = _faction_color(faction)
+
+    recon_banner = ""
+    if prior_recon:
+        _pd = prior_recon.get("dossier") or {}
+        _who = prior_recon.get("party_name") or "a prior crew"
+        _ev = _pd.get("event") or prior_recon.get("event_name") or "an earlier job"
+        _vn = prior_recon.get("venue") or "the mark's circle"
+        _oc = prior_recon.get("outcome", "scouted")
+        _note = (" The intel is solid -- use it to skip a surveillance lead."
+                 if _oc == "success" else
+                 " The scout was blown; treat the intel as good-but-incomplete."
+                 if _oc == "partial" else
+                 " The scout went sideways; verify before you commit.")
+        recon_banner = (
+            f'<div style="background:#eef6ff;border:1px solid #3a6898;border-radius:6px;padding:8px 12px;margin:12px 0;font-size:13px;">'
+            f'<strong>Built on prior recon:</strong> {_e(_who)} scouted {_e(_vn)} during {_e(_ev)} ({_e(_oc)}).{_e(_note)}'
+            f'</div>'
+        )
 
     map_html = ""
     if map_path and map_path.exists():
@@ -755,6 +810,13 @@ def render_assassination_module(
     approaches_html = "".join(_approach_card(a, i, fc) for i, a in enumerate(approaches))
     surveillance_html = "".join(_surveillance_card(s, i) for i, s in enumerate(surveillance))
     routine_html = _routine_table(target.get("routine", []))
+    # Method spine -- DC scaled to party level (defensive against strength shape).
+    try:
+        _ps = _party_strength()
+        _avg = int(_ps.get("avg_level", 5)) if isinstance(_ps, dict) else 5
+    except Exception:
+        _avg = 5
+    methods_html = _method_table(_assassination_methods(12 + max(0, (_avg - 3) // 2)))
 
     escape_routes_html = "".join(
         f'<li style="font-size:13px;margin:4px 0;"><strong>{_e(r.get("name",""))}:</strong> {_e(r.get("method",""))} '
@@ -763,6 +825,8 @@ def render_assassination_module(
     )
 
     body = f"""
+{recon_banner}
+{_failed_recon_heat_html(failed_recon)}
 <div style="border-left:4px solid {fc};padding:12px 18px;margin:20px 0;background:#fafafa;border-radius:0 8px 8px 0;">
   <h2 style="margin:0 0 4px;">Contract Briefing</h2>
   <div style="font-style:italic;color:#444;white-space:pre-line;">{_e(briefing.get("contact_speech",""))}</div>
@@ -822,6 +886,10 @@ def render_assassination_module(
 <div style="font-size:12px;color:#666;margin-bottom:8px;">Three viable methods — choose one or blend them.</div>
 {approaches_html}
 
+<h2>Method Options - How the Hit Goes Down</h2>
+<div style="font-size:12px;color:#666;margin-bottom:8px;">Each method is a skill check (with options) and its own setup and success/failure. Pick what fits the recon and the party -- a clean method keeps escape heat low; a loud one does not.</div>
+{methods_html}
+
 <hr>
 
 <h2>Exfiltration</h2>
@@ -848,6 +916,8 @@ def render_assassination_module(
 </div>
 """
 
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, faction)
 
 
@@ -976,11 +1046,13 @@ async def build_assassination_module(mission: dict, out_dir: Optional[Path] = No
     security     = _get_security_profile(tier)
     client_style = _get_client_style(faction)
     hit_site     = _pick_hit_site(faction, tier)
+    failed_recon = _failed_recon_heat(mission.get("opposing_faction", "") or faction)
+    security     = _heighten_security(security, failed_recon)
 
     logger.info(f"[ASSASSIN] Security={security['label']} | site={hit_site}")
 
     body = mission.get("body") or mission.get("description") or ""
-    target_name_hint = _extract_target_name(body)
+    target_name_hint = mission.get("target_npc_name") or _extract_target_name(body)
     if target_name_hint:
         logger.info(f"[ASSASSIN] Extracted target name hint: {target_name_hint!r}")
 
@@ -1000,10 +1072,7 @@ async def build_assassination_module(mission: dict, out_dir: Optional[Path] = No
     # A1111 map
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_assassination_map(hit_site, target, security, out_dir)
-        else:
-            logger.warning("[ASSASSIN] A1111 not available — skipping map")
+        map_path = await _generate_assassination_map(hit_site, target, security, out_dir)
 
     # Mimir module
     from src.mission_builder.mimir_module import (
@@ -1011,17 +1080,38 @@ async def build_assassination_module(mission: dict, out_dir: Optional[Path] = No
         upload_map as _mu,
         render_mimir_section as _ms,
         push_documents as _mpd,
+        enrich_mission_loot as _mel,
     )
     _mimir_id = await _mc(mission, mission_type="assassination")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Hit Site Map")
 
+    # Build on a prior infiltration's recon (explicit parent_recon_id if spawned,
+    # else best match for the mark's faction).
+    prior_recon = None
+    try:
+        from src.db_api import find_recon_for_followup, get_recon_by_id
+        _pid = mission.get("parent_recon_id")
+        if _pid:
+            prior_recon = get_recon_by_id(_pid)
+        if not prior_recon:
+            prior_recon = find_recon_for_followup(host_faction=mission.get("opposing_faction", "") or faction)
+    except Exception as _recon_err:
+        logger.debug(f"[ASSASSIN] recon lookup skipped: {_recon_err}")
+
     # Module HTML
     module_html = render_assassination_module(
-        mission, briefing, target, security, surveillance, approaches, exfil, map_path, out_dir,
+        mission, briefing, target, security, surveillance, approaches, exfil, map_path, out_dir, prior_recon, failed_recon,
     )
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
+    if prior_recon and prior_recon.get("id"):
+        try:
+            from src.db_api import mark_recon_consumed
+            mark_recon_consumed(prior_recon["id"], mission.get("id"))
+        except Exception as _recon_err:
+            logger.debug(f"[ASSASSIN] recon consume skipped: {_recon_err}")
 
     # Session HTML
     session_html = render_assassination_session(
@@ -1044,7 +1134,13 @@ async def build_assassination_module(mission: dict, out_dir: Optional[Path] = No
         f"- Guards: {security.get('guards','')}\n"
         f"- Patrol: {security.get('patrol','')}\n"
         f"- Alarm: {security.get('alarm','')}\n\n"
-        f"### Approaches\n"
+        + (
+            f"### Heightened Security From Failed Recon\n"
+            f"- Prior failed dossier: #{failed_recon.get('id')}\n"
+            f"- Effect: guards challenge repeated surveillance, forged access, and cover identities earlier than normal.\n\n"
+            if failed_recon else ""
+        )
+        + f"### Approaches\n"
         + "\n".join(f"- {a.get('label','')}: {a.get('entry_method','')}" for a in approaches)
         + "\n\n### Exfiltration\n"
         f"- Heat: {security.get('escape_heat','')}\n"
@@ -1104,8 +1200,8 @@ async def build_assassination_module(mission: dict, out_dir: Optional[Path] = No
 
     # DB slug
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="ASSASSIN")
     except Exception as _dbe:
         logger.warning(f"[ASSASSIN] Could not write module_slug: {_dbe}")
 

@@ -1,4 +1,4 @@
-﻿"""
+"""
 strange_occurrences_pipeline.py - Standalone pipeline for weird civic cases.
 
 Strange Occurrences are not generic investigations. They are cases where the
@@ -20,6 +20,7 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import asyncio
 import json
@@ -249,7 +250,14 @@ def _specificity_score(plan: Dict[str, Any], context: Dict[str, Any]) -> int:
 def _is_generic_plan(plan: Dict[str, Any], context: Dict[str, Any]) -> bool:
     blob = json.dumps(plan, ensure_ascii=False).lower()
     has_context = bool(context.get("canon_terms") or context.get("weird_markers") or context.get("stakes"))
-    return (has_context and _specificity_score(plan, context) < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
+    score = _specificity_score(plan, context)
+    if has_context and score >= 3:
+        # Anchored in mission canon -- markers alone cannot reject it. The
+        # fallback fields merged into partial LLM plans contain some of our own
+        # markers, so a marker hit on an anchored plan is self-poisoning, not
+        # a signal the plan is generic.
+        return False
+    return (has_context and score < 3) or any(marker in blob for marker in GENERIC_PLAN_MARKERS)
 
 
 def _find_skill_map(data: Any) -> Dict[str, Any]:
@@ -384,6 +392,19 @@ def _interested_parties(sponsor: str, occurrence_type: str) -> List[Dict[str, st
     return selected[:6]
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, tokens: int = 2600) -> str:
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -394,13 +415,13 @@ async def _ollama(prompt: str, tokens: int = 2600) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=240.0) as c:
-            r = await c.post(
+            r = await text_post(c,
                 OLLAMA_URL,
                 json={
                     "model": OLLAMA_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "options": {"temperature": 0.88, "num_predict": tokens},
+                    "options": {"temperature": 0.88, "num_predict": tokens, "num_ctx": _fit_ctx(prompt, tokens)},
                 },
             )
             r.raise_for_status()
@@ -465,7 +486,15 @@ resolution_paths[8 objects: choice, result, pay, kharma, faction_reaction],
 combat_or_hazard_options[5 strings],
 tnn_angle, follow_up, news_seed.
 JSON only."""
-    data = _parse_json(await _ollama(prompt))
+    data = None
+    for attempt in range(3):
+        data = _parse_json(await _ollama(prompt))
+        if data:
+            break
+        logger.warning(f"[STRANGE] LLM returned no usable plan (attempt {attempt + 1}/3) for '{mission.get('title', 'Strange Occurrence')}'")
+        await asyncio.sleep(2)
+    if not data:
+        logger.warning("[STRANGE] LLM unavailable after retries; using mission-faithful fallback")
     return _normalize_plan(data, mission, occurrence_type, sponsor, locations, parties, dcs)
 
 
@@ -606,11 +635,14 @@ def _table(rows: List[tuple]) -> str:
 
 
 def _evidence_table(rows: List[Dict[str, Any]]) -> str:
+    def _setup(r: Dict[str, Any]) -> str:
+        return r.get("setup") or f"Work the {r.get('lane', 'lane')} with {r.get('skill', 'the relevant skill')} to surface what it hides."
     body = "".join(
-        f"<tr><td>{_e(r.get('lane'))}</td><td>{_e(r.get('skill'))} DC {_e(r.get('dc'))}</td><td>{_e(r.get('clue'))}</td><td>{_e(r.get('if_failed'))}</td></tr>"
+        f"<tr><td>{_e(r.get('lane'))}</td><td>{_e(r.get('skill'))} DC {_e(r.get('dc'))}</td>"
+        f"<td>{_e(_setup(r))}</td><td>{_e(r.get('clue'))}</td><td>{_e(r.get('if_failed'))}</td></tr>"
         for r in rows
     )
-    return "<table><tr><th>Lane</th><th>Skill</th><th>Clue</th><th>Fail Forward</th></tr>" + body + "</table>"
+    return "<table><tr><th>Lane</th><th>Skill</th><th>Setup</th><th>On Success (Clue)</th><th>On Failure</th></tr>" + body + "</table>"
 
 
 def _witness_table(rows: List[Dict[str, Any]]) -> str:
@@ -643,6 +675,20 @@ def render_module(mission: dict, occurrence_type: str, sponsor: Dict[str, str], 
         ("Party", f"{strength['party_size']} PCs, average level {strength['avg_level']}; strong skills: {', '.join(strength.get('high_skills', [])) or 'unknown'}"),
     ]), fc)
     body += _card("Public Report", f"<p>{_e(plan.get('public_report'))}</p><p><strong>First scene:</strong> {_e(plan.get('first_scene'))}</p>", "#8a5a1f")
+    _ret = (mission.get("returned_npc_name") or "").strip()
+    if _ret:
+        _rstatus = mission.get("returned_npc_status") or "undead"
+        _rhints = mission.get("returned_npc_hints") or []
+        body += _card(
+            "DM Secret - The Illegal Return",
+            f"<p>The strange occurrence is <strong>{_e(_ret)}</strong>, who has returned from the graveyard "
+            f"(<em>{_e(_rstatus)}</em>) without leave. Players should <strong>deduce</strong> this from the clues -- "
+            f"do not hand them the name.</p>"
+            f"<h3>Clues planted (no name on the card)</h3>{_ul(_rhints)}"
+            f"<p><strong>Resolution:</strong> success lays {_e(_ret)} back to rest -- the board returns them to the "
+            f"graveyard automatically on completion, whether a player party or an NPC party clears it.</p>",
+            "#7b1e1e",
+        )
     body += _card("Truth / Moral Question", f"<p><strong>Truth:</strong> {_e(plan.get('true_situation'))}</p><p><strong>Question:</strong> {_e(plan.get('moral_question'))}</p><p><strong>Cause:</strong> {_e(plan.get('culprit_or_cause'))}</p>", "#7b1e1e")
     body += _card("Uncanny Rule", f"<p>{_e(plan.get('uncanny_rule'))}</p><h3>Explanation Ladder</h3>{_ul(plan.get('explanation_ladder', []))}", "#2a6a2a")
     body += _card("Locations", _table(loc_rows), "#555")
@@ -655,24 +701,81 @@ def render_module(mission: dict, occurrence_type: str, sponsor: Dict[str, str], 
     body += _card("Combat / Hazard Options", _ul(plan.get("combat_or_hazard_options", [])), "#c85320")
     body += _card("Resolution Determines Pay", _resolution_table(plan.get("resolution_paths", [])), "#2a6a2a")
     body += _card("TNN / Follow-Up", _table([("TNN angle", plan.get("tnn_angle", "")), ("News seed", plan.get("news_seed", "")), ("Follow-up", plan.get("follow_up", ""))]), "#3a6898")
-    return _page(title, body, faction)
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
+    return _page(title, body, faction, mission_id=mission.get("id"))
 
 
 def render_session(mission: dict, sponsor: Dict[str, str], plan: Dict[str, Any]) -> str:
     title = mission.get("title") or plan.get("case_title") or "Strange Occurrence"
     faction = sponsor["sponsor"]
     fc = _faction_color(faction)
+
+    # Scene order from the plan's structure string → ordered checklist
+    structure_str = plan.get("structure") or "Report -> Scene -> Truth -> Resolution"
+    scene_steps = [s.strip() for s in re.split(r"->|→|\|", structure_str) if s.strip()]
+    scene_html = "".join(
+        f'<p><input type="checkbox"> <strong>Scene {i}:</strong> {_e(s)}</p>'
+        for i, s in enumerate(scene_steps, 1)
+    ) or "<p>No scene order defined.</p>"
+
+    # Explanation ladder → ordered progress track
+    ladder = plan.get("explanation_ladder") or []
+    ladder_html = "".join(
+        f'<p><input type="checkbox"> {_e(step)}</p>' for step in ladder
+    ) or "<p>No explanation ladder defined.</p>"
+
+    # Witnesses checklist
+    witnesses_html = "".join(
+        f'<p><input type="checkbox"> <strong>{_e(w.get("name","?"))}</strong> — {_e(w.get("role",""))}</p>'
+        for w in plan.get("witnesses", [])
+    ) or "<p>No witnesses listed.</p>"
+
+    # Evidence checklist
+    evidence_html = "".join(
+        f'<p><input type="checkbox"> {_e(e.get("lane",""))}: {_e(e.get("clue",""))}</p>'
+        for e in plan.get("evidence_ladder", [])
+    ) or "<p>No evidence lanes defined.</p>"
+
+    # When the party stalls — quick escalation menu
+    stall_html = (
+        "<p><strong>Choose one escalation if momentum stalls:</strong></p>"
+        "<p><input type='checkbox'> A witness recants or disappears</p>"
+        "<p><input type='checkbox'> Faction arrives and demands the party stand down</p>"
+        "<p><input type='checkbox'> The occurrence does something the public sees</p>"
+        "<p><input type='checkbox'> A new record surfaces contradicting the current theory</p>"
+        "<p><input type='checkbox'> TNN runs a story that makes the party look reckless</p>"
+        "<p><input type='checkbox'> The uncanny rule triggers visibly in a crowded space</p>"
+    )
+
     body = f'<h1 style="color:{fc};">{_e(title)}</h1>'
-    body += _card("Live Case State", _table([
+    body += _card("Scene Order", scene_html, fc)
+    body += _card("Explanation Progress", ladder_html, "#3a6898")
+    body += _card("Witnesses", witnesses_html, "#8a5a1f")
+    body += _card("Evidence Checklist", evidence_html, "#3a6898")
+    body += _card("Case State", _table([
         ("Sponsor", faction),
         ("Contact", sponsor["contact"]),
+        ("Uncanny rule", plan.get("uncanny_rule") or "TBD"),
         ("Current theory", "<textarea rows='2' style='width:100%;font-family:inherit;'></textarea>"),
         ("Moral read", "<select><option>Threat</option><option>Victim</option><option>Guardian</option><option>Witness</option><option>Tool of someone else</option><option>Unknown</option></select>"),
     ]), fc)
-    body += _card("Evidence Checklist", "".join(f"<p><input type='checkbox'> {_e(e.get('lane'))}: {_e(e.get('clue'))}</p>" for e in plan.get("evidence_ladder", [])), "#3a6898")
-    body += _card("Witnesses", "".join(f"<p><input type='checkbox'> {_e(w.get('name'))} - {_e(w.get('role'))}</p>" for w in plan.get("witnesses", [])), "#8a5a1f")
-    body += _card("Resolution", "<p><strong>Chosen ending:</strong> <select><option>Contract Clean</option><option>Moral Override</option><option>Protected Weird</option><option>Culprit Exposed</option><option>Proper Rest</option><option>Public Scandal</option><option>Bad Ending</option></select></p><p><strong>Pay earned?</strong> <select><option>Full</option><option>Partial</option><option>No EC, Kharma/standing only</option><option>No reward, fallout</option></select></p><textarea rows='4' style='width:100%;font-family:inherit;' placeholder='What did the party decide and who is angry?'></textarea>", "#2a6a2a")
-    return _page(title, body, faction)
+    body += _card("When The Party Stalls", stall_html, "#7b1e1e")
+    body += _card("Resolution", (
+        "<p><strong>Chosen ending:</strong> <select>"
+        "<option>Contract Clean</option><option>Moral Override</option>"
+        "<option>Protected Weird</option><option>Culprit Exposed</option>"
+        "<option>Proper Rest</option><option>Public Scandal</option>"
+        "<option>Bad Ending</option></select></p>"
+        "<p><input type='checkbox'> Occurrence contained &nbsp;"
+        "<input type='checkbox'> Truth revealed &nbsp;"
+        "<input type='checkbox'> Faction satisfied</p>"
+        "<p><strong>Pay earned?</strong> <select>"
+        "<option>Full</option><option>Partial</option>"
+        "<option>No EC, Kharma/standing only</option><option>No reward, fallout</option></select></p>"
+        "<textarea rows='4' style='width:100%;font-family:inherit;' placeholder='What did the party decide and who is angry?'></textarea>"
+    ), "#2a6a2a")
+    return _page(title, body, faction, mission_id=mission.get("id"))
 
 
 def _guides(plan: Dict[str, Any], occurrence_type: str, sponsor: Dict[str, str], parties: List[Dict[str, str]], dcs: Dict[str, int]) -> Dict[str, str]:
@@ -726,9 +829,11 @@ async def build_strange_occurrences_module(mission: dict, out_dir: Optional[Path
 
     plan = await _generate_plan(mission, occurrence_type, sponsor, locations, parties, dcs, strength)
 
-    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="strange_occurrence")
-    _html = render_module(mission, occurrence_type, sponsor, locations, parties, plan, dcs, strength) + _ms([], [], _mimir_id or "")
+    _html = render_module(mission, occurrence_type, sponsor, locations, parties, plan, dcs, strength)
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    _html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(_html, encoding="utf-8")
     (out_dir / "session.html").write_text(render_session(mission, sponsor, plan), encoding="utf-8")
 
@@ -744,8 +849,27 @@ async def build_strange_occurrences_module(mission: dict, out_dir: Optional[Path
             {"title": f"{title} — Evidence & Witness","type": "custom",      "content": guides["chart"]},
         ])
 
+    # Pull an incident-site map from the library
+    _so_maps: list = []
+    try:
+        from src.battle_map_library import copy_library_map_for_mission
+        from src.mission_builder.html_renderer import render_maps_page
+        _district = plan.get("location", {}).get("district", "") if isinstance(plan.get("location"), dict) else ""
+        _lib = copy_library_map_for_mission(mission, out_dir / "maps" / "incident_site.png",
+                                            mission_type="investigation", map_type="interior", district=_district)
+        if _lib:
+            _so_maps = [_lib]
+            (out_dir / "maps.html").write_text(
+                render_maps_page(title, sponsor["sponsor"], _so_maps, "{}"), encoding="utf-8"
+            )
+    except Exception as _me:
+        logger.warning(f"[STRANGE] Library map failed: {_me}")
+
     try:
         from src.mission_builder.html_renderer import render_index
+        _so_clinks = component_links(has_maps=bool(_so_maps))
+        if _so_maps:
+            _so_clinks.append(("maps", "maps.html"))
         index_html = render_index(
             novel_title=title,
             faction=sponsor["sponsor"],
@@ -753,9 +877,9 @@ async def build_strange_occurrences_module(mission: dict, out_dir: Optional[Path
             cr=mission.get("cr", max(1, int(float(strength["avg_level"])))),
             player_name=mission.get("player_name", "") or "Open",
             chapters=[],
-            components=component_links(has_maps=False),
+            components=_so_clinks,
             chart_pack=None,
-            map_count=0,
+            map_count=len(_so_maps),
         )
         index_path = out_dir / "index.html"
         index_path.write_text(index_html, encoding="utf-8")
@@ -764,8 +888,8 @@ async def build_strange_occurrences_module(mission: dict, out_dir: Optional[Path
         index_path = out_dir / "module.html"
 
     try:
-        from src.db_api import raw_execute
-        raw_execute("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="STRANGE")
     except Exception as e:
         logger.warning(f"[STRANGE] Could not write module_slug: {e}")
 

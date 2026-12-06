@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from src.db_api import raw_query as _rq, raw_execute as _rx
+from src.db_api import raw_query as _rq, raw_execute as _rx, add_npc_history_event
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +69,11 @@ def _save_outcomes(outcomes: List[Dict]) -> None:
                 continue
             _rx(
                 """INSERT INTO mission_outcomes
-                   (mission_title, faction, opposing_faction, tier, completed_by,
+                   (mission_id, mission_title, faction, opposing_faction, tier, completed_by,
                     completed_at, result, npcs_killed, key_decisions, location_changes,
                     loose_threads, notable_moments, consequences_json)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (o.get("mission_title"), o.get("faction"), o.get("opposing_faction",""),
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (o.get("mission_id") or None, o.get("mission_title"), o.get("faction"), o.get("opposing_faction",""),
                  o.get("tier"), o.get("completed_by"), o.get("completed_at"),
                  o.get("result"), o.get("npcs_killed"), o.get("key_decisions"),
                  o.get("location_changes"), o.get("loose_threads"), o.get("notable_moments"),
@@ -110,11 +110,11 @@ def save_outcome(outcome: Dict) -> None:
     try:
         _rx(
             """INSERT INTO mission_outcomes
-               (mission_title, faction, opposing_faction, tier, completed_by,
+               (mission_id, mission_title, faction, opposing_faction, tier, completed_by,
                 completed_at, result, npcs_killed, key_decisions, location_changes,
                 loose_threads, notable_moments, consequences_json)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (outcome.get("mission_title"), outcome.get("faction"), outcome.get("opposing_faction",""),
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (outcome.get("mission_id") or None, outcome.get("mission_title"), outcome.get("faction"), outcome.get("opposing_faction",""),
              outcome.get("tier"), outcome.get("completed_by"), outcome.get("completed_at"),
              outcome.get("result"), outcome.get("npcs_killed"), outcome.get("key_decisions"),
              outcome.get("location_changes"), outcome.get("loose_threads"), outcome.get("notable_moments"),
@@ -261,10 +261,19 @@ def archive_outcomes_weekly() -> Optional[str]:
 # Consequence processing — NPC deaths, faction enmity, etc.
 # ---------------------------------------------------------------------------
 
+def _hist(npc: dict, body: str) -> None:
+    npc_id = npc.get("_db_id") or npc.get("id")
+    if npc_id:
+        add_npc_history_event(int(npc_id), body)
+    npc.setdefault("history", []).append(body)
+
 def _load_npcs() -> List[Dict]:
     try:
         from src.db_api import raw_query as _rq
-        rows = _rq("SELECT name, faction, role, location, status, data_json FROM npcs WHERE status IN ('alive','injured','undead','doppelganger') ORDER BY name") or []
+        # SELECT * so ALL real columns win over the blob, not just the six that
+        # happened to be named. `secret`, `motivation`, `oracle_notes`, `rank`
+        # and `relationships` were previously read from the mirror.
+        rows = _rq("SELECT * FROM npcs WHERE status IN ('alive','injured','undead','doppelganger') ORDER BY name") or []
         npcs = []
         for row in rows:
             dj = row.get("data_json") or {}
@@ -272,9 +281,10 @@ def _load_npcs() -> List[Dict]:
                 try: dj = json.loads(dj)
                 except: dj = {}
             # DB columns win over stale data_json values
-            npc = {**dj,
-                   "name": row["name"], "faction": row["faction"], "role": row["role"],
-                   "location": row["location"], "status": row["status"]}
+            npc = dict(dj) if isinstance(dj, dict) else {}
+            npc.update({k: v for k, v in row.items()
+                        if k not in ("data_json", "appearance_json") and v is not None})
+            npc["_db_id"] = row["id"]
             if "history" not in npc:
                 npc["history"] = []
             npcs.append(npc)
@@ -298,15 +308,22 @@ def _save_npcs(npcs: List[Dict]) -> None:
 def _load_graveyard() -> List[Dict]:
     try:
         from src.db_api import raw_query as _rq
-        rows = _rq("SELECT name, faction, role, status, data_json FROM npcs WHERE status='dead' ORDER BY name") or []
+        rows = _rq("SELECT * FROM npcs WHERE status='dead' ORDER BY name") or []
         npcs = []
         for row in rows:
-            npc = {"name": row["name"], "faction": row["faction"], "role": row["role"], "status": "dead"}
             dj = row.get("data_json") or {}
             if isinstance(dj, str):
                 try: dj = json.loads(dj)
                 except: dj = {}
-            npc.update(dj)
+            # Blob FIRST, columns overlaid. This was `npc.update(dj)`, which let
+            # the mirror overwrite the columns -- including `status`, in the
+            # GRAVEYARD loader. A stale blob saying "alive" put a dead NPC back
+            # among the living. The column is authoritative, always.
+            npc = dict(dj) if isinstance(dj, dict) else {}
+            npc.update({k: v for k, v in row.items()
+                        if k not in ("data_json", "appearance_json") and v is not None})
+            npc["_db_id"] = row.get("id")
+            npc["status"] = "dead"
             if "history" not in npc:
                 npc["history"] = []
             npcs.append(npc)
@@ -371,9 +388,12 @@ def process_npc_deaths(killed_text: str, mission_title: str) -> List[str]:
 
         # Mark dead and move to graveyard
         npc["status"] = "dead"
-        npc["history"].append(f"[{today}] Killed during mission: {mission_title}")
+        _hist(npc, f"[{today}] Killed during mission: {mission_title}")
         npc["moved_to_graveyard_at"] = datetime.now().isoformat()
-        npc["cause_of_death"] = f"Killed by adventurers during '{mission_title}'"
+        npc["death_cause"] = f"Killed by adventurers during '{mission_title}'"
+        npc_id = npc.get("_db_id") or npc.get("id")
+        if npc_id:
+            _rx("UPDATE npcs SET death_cause=%s WHERE id=%s", (npc["death_cause"], npc_id))
 
         # Avoid duplicate in graveyard
         if not any(g.get("name") == npc_name for g in graveyard):
@@ -398,9 +418,7 @@ def process_npc_deaths(killed_text: str, mission_title: str) -> List[str]:
                          and n.get("status") in ("alive", "injured", "undead", "doppelganger")]
         for ally in faction_allies:
             ally_name = ally.get("name", "?")
-            ally["history"].append(
-                f"[{today}] Faction-mate {npc_name} was killed by adventurers. Enmity noted."
-            )
+            _hist(ally, f"[{today}] Faction-mate {npc_name} was killed by adventurers. Enmity noted.")
             existing_notes = ally.get("oracle_notes", "")
             enmity_note = f"Hostile toward adventurers who killed {npc_name}."
             if enmity_note not in existing_notes:

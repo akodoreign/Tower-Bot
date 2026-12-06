@@ -1,4 +1,4 @@
-﻿"""
+"""
 infestation_pipeline.py — Full pipeline for Infestation mission modules.
 
 Replaces the generic dungeon/scene pipeline for missions of type
@@ -23,16 +23,14 @@ from __future__ import annotations
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
 import logging
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, Dict, List, Tuple
+from typing import Any, Optional, Dict, List, Tuple
 
-import httpx
 
 from src.log import logger
 from src.mission_builder.infestation_layout import (
@@ -51,7 +49,6 @@ OUTPUT_BASE     = Path(__file__).resolve().parent.parent.parent / "generated_mod
 ROOM_MAP_CACHE  = OUTPUT_BASE / "_room_map_cache"
 OLLAMA_URL      = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL    = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL       = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 # ---------------------------------------------------------------------------
 # Mission type detection
@@ -97,6 +94,19 @@ def choose_subtype(mission: dict) -> str:
 # Ollama helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ask(prompt: str, system: str = "", timeout: int = 120, tokens: int = 1200) -> str:
     """Call Ollama via the shared queue with up to 10 retries and backoff."""
     from src.ollama_queue import call_ollama
@@ -111,7 +121,7 @@ async def _ask(prompt: str, system: str = "", timeout: int = 120, tokens: int = 
         "messages": messages,
         "stream":   False,
         "think":    False,
-        "options":  {"num_predict": tokens, "temperature": 0.75},
+        "options":  {"num_predict": tokens, "temperature": 0.75, "num_ctx": _fit_ctx(system + prompt, tokens)},
     }
 
     max_attempts = 10
@@ -397,11 +407,38 @@ async def generate_room_batch(
     boss_name = monsters.get("boss", {}).get("name", "the boss")
     note      = monsters.get("infestation_note", "")
 
+    # Build explicit monster roster lines for the prompt so the LLM uses real names
+    variants = monsters.get("variants") or []
+    roster_lines = []
+    for v in variants:
+        cr_str  = v.get("cr", "?")
+        density = v.get("density_note", "").lower()
+        if "light" in density:
+            count_hint = "1–2"
+        elif "heavy" in density or "swarm" in density:
+            count_hint = "4–6"
+        else:
+            count_hint = "2–4"
+        roster_lines.append(f"  - {v.get('name','?')} (CR {cr_str}) — {count_hint} in normal/heavy rooms")
+    if boss_name:
+        boss_cr = str(monsters.get("boss", {}).get("cr", "?"))
+        roster_lines.append(f"  - {boss_name} (CR {boss_cr}) — BOSS ROOM ONLY, plus 2-3 minions from above")
+    roster_text = "\n".join(roster_lines) or f"  - {primary} (use judgment)"
+
     prompt = f"""Infestation mission: "{mission.get('title','Unknown')}"
 Location type: {layout.subtype} — {len(layout.rooms)} rooms total.
 Faction: {mission.get('faction','Independent')}
-Primary infestation: {primary} and {secondary}. {note}
-Boss creature: {boss_name} (in the boss room only).
+Infestation note: {note}
+
+MONSTER ROSTER (use ONLY these names — no invented creatures):
+{roster_text}
+
+DENSITY GUIDE:
+  empty  → no monsters
+  light  → 1-2 of the weakest roster creature
+  normal → 2-4 mixed roster creatures
+  heavy  → 4-6 mixed, at least one stronger variant
+  boss   → {boss_name} + 2-3 minions
 
 Generate content for these {len(room_list)} rooms. Output exactly this JSON:
 {{
@@ -411,11 +448,11 @@ Generate content for these {len(room_list)} rooms. Output exactly this JSON:
       "name": "short evocative room name",
       "read_aloud": "2-3 sentences read aloud to players. Specific sensory details. No monster spoilers unless visible.",
       "dm_notes": "What the DM knows: hidden features, monster positions, traps, secrets.",
-      "monsters": "Which monsters are here and how many. Use density: empty=none, light=1-2 weak, normal=2-4 standard, heavy=4-6 mixed, boss=boss creature + 2-3 minions.",
+      "monsters": "REQUIRED: Name the exact creatures present and their count. E.g. '2 Giant Sewer Rats lurking behind the pipes, 1 Black Pudding in the drainage channel.' For rooms with no enemies write 'empty'.",
       "features": ["feature 1", "feature 2", "feature 3"],
       "exits": "Describe how exits look — a corroded hatch, a collapsed archway, etc.",
       "treasure": "Loot or nothing — be specific (e.g. '12 EC in a rusted tin', 'a faction signet ring').",
-      "hazard": "Environmental hazard or trap (or null)."
+      "hazard": "Environmental hazard or trap (or null if none)."
     }}
   ]
 }}
@@ -639,204 +676,247 @@ _ROOM_TYPE_OVERLAYS: Dict[str, str] = {
 }
 
 
-async def _check_a1111() -> bool:
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
-            r = await c.get(f"{A1111_URL}/sdapi/v1/sd-models")
-            return r.status_code == 200
-    except Exception:
-        return False
-
-
-_loras_refreshed = False
-
-
-async def _ensure_loras_refreshed() -> None:
-    global _loras_refreshed
-    if _loras_refreshed:
-        return
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as c:
-            r = await c.post(f"{A1111_URL}/sdapi/v1/refresh-loras")
-            logger.info(f"[INFEST] A1111 LoRA list refreshed ({r.status_code})")
-    except Exception as e:
-        logger.warning(f"[INFEST] LoRA refresh failed (non-fatal): {e}")
-    _loras_refreshed = True
-
-
 def _room_map_cache_path(subtype: str, room_type: str, density: str) -> Path:
     """Stable cache path keyed on subtype + room_type + density."""
     slug = re.sub(r"[^\w]", "_", room_type.lower().strip())[:40]
     return ROOM_MAP_CACHE / subtype / f"{slug}__{density}.png"
 
 
-async def generate_room_map(
-    room: InfestationRoom,
-    room_content: dict,
-    layout: InfestationLayout,
-    out_dir: Path,
-    lora_name: str = "",
-    lora_weight: float = 0.0,
-) -> Optional[Path]:
-    """Generate a single A1111 map for one room. Returns Path or None.
+# Subtype → map_type tag used to query battle_maps_library
+_SUBTYPE_MAP_TYPE: Dict[str, str] = {
+    "sewer":    "sewer",
+    "basement": "dungeon",
+    "lair":     "cave",
+    "dungeon":  "dungeon",
+}
 
-    Checks ROOM_MAP_CACHE first — identical subtype+room_type+density reuse the
-    existing PNG so A1111 is skipped for rooms we've seen before.
+
+def _annotate_map_with_labels(
+    src_path: Path,
+    rooms: List[InfestationRoom],
+    layout: InfestationLayout,
+    label_order: List[int],   # room_ids in A/B/C order
+    out_path: Path,
+) -> Path:
     """
+    Draw a yellow circle with a black letter (A, B, C…) onto the map image
+    at each room's grid position.  Returns the annotated image path.
+
+    How label positions work:
+      Each InfestationRoom has grid_x / grid_y — its column/row in the
+      abstract dungeon grid.  We scale those to pixel coordinates using the
+      grid's bounding box and a 10 % margin so labels don't land on edges.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.open(src_path).convert("RGBA")
+    draw = ImageDraw.Draw(img)
+    W, H = img.size
+
+    room_by_id = {r.room_id: r for r in rooms}
+
+    xs = [r.grid_x for r in rooms]
+    ys = [r.grid_y for r in rooms]
+    span_x = max(1, max(xs) - min(xs))
+    span_y = max(1, max(ys) - min(ys))
+    min_x, min_y = min(xs), min(ys)
+
+    MARGIN = 0.10   # keep labels 10 % away from edges
+    usable_w = W * (1 - 2 * MARGIN)
+    usable_h = H * (1 - 2 * MARGIN)
+
+    # Circle radius scales with image size — comfortable on any resolution
+    radius = max(14, min(W, H) // 28)
+    font_size = max(12, radius)
+
+    # Try to load a readable TTF; fall back to PIL default if unavailable
+    font = None
+    for candidate in [
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]:
+        try:
+            font = ImageFont.truetype(candidate, font_size)
+            break
+        except Exception:
+            pass
+
+    for i, room_id in enumerate(label_order):
+        room = room_by_id.get(room_id)
+        if not room:
+            continue
+        letter = chr(ord("A") + i)
+
+        # Map grid coordinates → pixel coordinates
+        px = int(W * MARGIN + ((room.grid_x - min_x) / span_x) * usable_w) if span_x else W // 2
+        py = int(H * MARGIN + ((room.grid_y - min_y) / span_y) * usable_h) if span_y else H // 2
+
+        # Draw shadow for legibility on any background
+        for dx, dy in [(-1, -1), (1, -1), (-1, 1), (1, 1)]:
+            draw.ellipse(
+                [px - radius + dx, py - radius + dy, px + radius + dx, py + radius + dy],
+                fill=(0, 0, 0, 160),
+            )
+
+        # Main circle — yellow fill, black border
+        draw.ellipse(
+            [px - radius, py - radius, px + radius, py + radius],
+            fill=(255, 220, 40, 230),
+            outline=(0, 0, 0, 255),
+            width=2,
+        )
+
+        # Letter centred in circle
+        if font:
+            bbox = font.getbbox(letter)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            draw.text((px - tw // 2, py - th // 2), letter, fill=(0, 0, 0, 255), font=font)
+        else:
+            draw.text((px, py), letter, fill=(0, 0, 0, 255), anchor="mm")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.convert("RGB").save(out_path, "PNG")
+    return out_path
+
+
+def pull_and_annotate_overview(
+    layout: InfestationLayout,
+    label_order: List[int],
+    out_dir: Path,
+) -> Optional[Path]:
+    """
+    Pull one map from battle_maps_library matching the infestation subtype,
+    annotate it with A/B/C… labels at room grid positions, and save to
+    out_dir/maps/overview_labeled.png.
+
+    Returns the annotated path, or None if no library map is available.
+    """
+    from src.battle_map_library import get_battle_map
     import shutil
 
     maps_dir = out_dir / "maps"
-    maps_dir.mkdir(exist_ok=True)
+    maps_dir.mkdir(parents=True, exist_ok=True)
 
-    # Name by grid coordinate (A1, B2, …) so filenames never collide with real area names.
-    _col = (room.room_id - 1) % layout.grid_w
-    _row = (room.room_id - 1) // layout.grid_w + 1
-    _grid_coord = f"{chr(65 + _col)}{_row}"
-    ts = datetime.now().strftime("%H%M%S")
-    out_path = maps_dir / f"R{room.room_id:02d}_{_grid_coord}_{ts}.png"
+    map_type = _SUBTYPE_MAP_TYPE.get(layout.subtype, "dungeon")
+    row = get_battle_map(map_type=map_type)
+    if not row:
+        # Fallback: any analyzed map will do
+        row = get_battle_map()
+    if not row:
+        logger.warning("[INFEST] No library map found for overview — skipping annotation")
+        return None
 
-    # --- Cache lookup ---
-    room_title = (
-        room_content.get("name")
-        or room_content.get("title")
-        or room.room_type.title()
-    )
-    cache_path = _room_map_cache_path(layout.subtype, room.room_type, room.monster_density)
-    map_context = {
-        "title": room_title,
-        "location": room_title,
-        "description": room_content.get("read_aloud", ""),
-        "kind": "infestation cave nest dungeon",
-    }
-    if cache_path.exists():
-        shutil.copy2(cache_path, out_path)
-        try:
-            from src.mission_builder.vtt_renderer import stylize_pretty_battlemap_safe, write_grid_sidecar
-            write_grid_sidecar(out_path, map_context)
-            stylize_pretty_battlemap_safe(out_path, map_context)
-        except Exception as _pe:
-            logger.warning(f"[INFEST] Cached map pretty pass failed: {_pe}")
-        logger.info(f"[INFEST] Room map cache hit: {cache_path.name} → {out_path.name}")
-        return out_path
+    src = Path(row.get("file_path", ""))
+    if not src.exists():
+        logger.warning(f"[INFEST] Library map file missing: {src}")
+        return None
 
-    base = _SUBTYPE_BASE_PROMPTS.get(layout.subtype, _SUBTYPE_BASE_PROMPTS["dungeon"])
-
-    # Room-type specific overlay
-    rtype_key = room.room_type.lower()
-    overlay = next(
-        (v for k, v in _ROOM_TYPE_OVERLAYS.items() if k in rtype_key),
-        ""
-    )
-    if room.is_boss:
-        overlay = _ROOM_TYPE_OVERLAYS["boss"]
-
-    # Pull features from room content
-    features = room_content.get("features", [])
-    feature_str = ", ".join(features[:3]) if features else ""
-
-    # Monster flavour
-    density_str = {
-        "empty":  "empty, no creatures",
-        "light":  "signs of creature activity",
-        "normal": "creature tracks and spoor",
-        "heavy":  "nest material, creature presence",
-        "boss":   "large nest, alpha territory markings, bone scatter",
-    }.get(room.monster_density, "")
-
-    # Infestation is always dungeon — override any caller-supplied defaults
-    _lora = lora_name or os.getenv("A1111_MAP_LORA_DUNGEON", "EnvyFluxDungeonMap01")
-    _weight = lora_weight if lora_weight > 0 else float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    _triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS", "detailed, map, dungeon")
-    prompt_parts = [
-        f"<lora:{_lora}:{_weight}>",
-        _triggers,
-        base,
-        overlay,
-        feature_str,
-        density_str,
-        "high contrast, clear room boundaries, grid-ready, flat top-down orthographic view",
-    ]
-    positive = ", ".join(p for p in prompt_parts if p)
-    negative = (
-        "isometric, perspective, 3D, characters, people, text, watermark, "
-        "blurry, low quality, side view, sky, outdoor, above ground"
-    )
-
-    payload = {
-        "prompt":          positive,
-        "negative_prompt": negative,
-        "width":           1024,
-        "height":          1024,
-        "steps":           20,
-        "cfg_scale":       1.0,
-        "sampler_name":    "Euler",
-        "seed":            -1,
-    }
-
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-
-    await _ensure_loras_refreshed()
+    raw_path = maps_dir / f"overview_raw_{layout.subtype}.png"
+    shutil.copy2(src, raw_path)
     try:
-        from src.news_feed import a1111_lock
-        from src.resource_cop import wait_for_a1111_turn
-        wait_seconds = int(os.getenv("INFESTATION_ROOM_MAP_WAIT_SECONDS", "1200"))
-        decision = await wait_for_a1111_turn("infestation_room_map", max_wait_seconds=wait_seconds)
-        if not decision.run_now:
-            logger.info(f"[INFEST] A1111 deferred by resource cop for R{room.room_id}: {decision.reason}")
-            return None
-        async with a1111_lock:
-            async with httpx.AsyncClient(timeout=600.0) as client:
-                resp = await client.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-    except Exception as e:
-        logger.error(f"[INFEST] A1111 failed for R{room.room_id}: {e}")
-        return None
+        from src.mission_builder.vtt_renderer import write_grid_sidecar
+        write_grid_sidecar(raw_path, {"map_type": map_type, "subtype": layout.subtype, "source": str(src)})
+    except Exception as _sc_err:
+        logger.warning(f"[INFEST] VTT sidecar write failed for raw map: {_sc_err}")
 
-    images = data.get("images", [])
-    if not images:
-        return None
-
+    out_path = maps_dir / "overview_labeled.png"
     try:
-        from src.mission_builder.vtt_renderer import save_vtt_battlemap_bytes
-        map_context["prompt"] = positive
-        ai_bytes = base64.b64decode(images[0])
-        await asyncio.to_thread(save_vtt_battlemap_bytes, out_path, ai_bytes, map_context)
-        png_bytes = out_path.read_bytes()
-        logger.info(f"[INFEST] Map saved: {out_path.name}")
-        # Write to persistent cache so future missions skip A1111 for this room type
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(png_bytes)
-            logger.info(f"[INFEST] Room map cached: {cache_path.relative_to(OUTPUT_BASE)}")
-        except Exception as _ce:
-            logger.warning(f"[INFEST] Could not cache map: {_ce}")
-        return out_path
-    except Exception as e:
-        logger.error(f"[INFEST] Map save failed for R{room.room_id}: {e}")
-        return None
-
-
-# ---------------------------------------------------------------------------
-# HTML renderer
-# ---------------------------------------------------------------------------
+        result = _annotate_map_with_labels(raw_path, layout.rooms, layout, label_order, out_path)
+        if result and result.exists():
+            try:
+                from src.mission_builder.vtt_renderer import write_grid_sidecar
+                write_grid_sidecar(result, {"map_type": map_type, "subtype": layout.subtype, "labeled": True})
+            except Exception as _sc_err2:
+                logger.warning(f"[INFEST] VTT sidecar write failed for labeled map: {_sc_err2}")
+        return result
+    except Exception as exc:
+        logger.warning(f"[INFEST] Map annotation failed: {exc} — using raw map")
+        return raw_path
 
 def _esc(t: str) -> str:
     import html
     return html.escape(str(t or ""))
 
 
+# Bare density labels the LLM sometimes outputs instead of real content
+_DENSITY_LABELS = {"empty", "light", "normal", "heavy", "boss"}
+
+
+def _format_monsters(monsters_field, room: InfestationRoom, roster: dict) -> str:
+    """
+    Render the room's monsters field as a clean text string.
+
+    Handles three cases:
+      1. List of dicts  — from plot-room injection: {"monster": name, "placement": ..., "count": N}
+      2. Bare density   — LLM returned "light" / "heavy" etc. instead of names; fall back to roster
+      3. Normal string  — LLM returned a proper description; use as-is
+    """
+    # Case 1: list of placement dicts (plot room)
+    if isinstance(monsters_field, list):
+        parts = []
+        for entry in monsters_field:
+            if isinstance(entry, dict):
+                name  = entry.get("monster") or entry.get("name") or "Unknown creature"
+                count = entry.get("count", 1)
+                place = entry.get("placement") or entry.get("position") or ""
+                line  = f"{count}× {name}"
+                if place:
+                    line += f" — {place}"
+                parts.append(line)
+            else:
+                parts.append(str(entry))
+        return "\n".join(parts) if parts else "None."
+
+    text = str(monsters_field or "").strip()
+
+    # Treat literal "None" strings (Python None leaked to str, or LLM echo) as empty
+    if text.lower() in ("none", "none.", "null", "") or text.lower().startswith("none —") or text.lower().startswith("none --"):
+        text = "empty"
+
+    # Case 2: bare density label — substitute from roster
+    if text.lower() in _DENSITY_LABELS:
+        density = room.monster_density
+        variants = roster.get("variants") or []
+        boss     = roster.get("boss") or {}
+
+        if density == "empty":
+            return "Empty — signs of recent passage only."
+        if density == "boss" and boss:
+            boss_name    = boss.get("name", "Boss creature")
+            boss_cr      = boss.get("cr", "?")
+            minion_name  = variants[0].get("name", "minion") if variants else "minion"
+            return f"1× {boss_name} (CR {boss_cr}) — central threat\n2–3× {minion_name} — flanking"
+        if not variants:
+            return f"{density.title()} encounter — see roster."
+        if density == "light":
+            v = variants[0]
+            return f"1–2× {v.get('name','creature')} (CR {v.get('cr','?')})"
+        if density == "heavy":
+            lines = []
+            for v in variants[:2]:
+                lines.append(f"3–4× {v.get('name','creature')} (CR {v.get('cr','?')})")
+            return "\n".join(lines)
+        # normal
+        lines = []
+        for v in variants[:2]:
+            lines.append(f"2–3× {v.get('name','creature')} (CR {v.get('cr','?')})")
+        return "\n".join(lines)
+
+    # Case 3: LLM gave a real description
+    return text if text else "None."
+
+
 def render_infestation_module(
     layout: InfestationLayout,
     monsters: dict,
     room_contents: Dict[int, dict],
-    room_maps: Dict[int, Path],      # room_id → PNG path relative to out_dir
+    room_maps: Dict[int, Path],      # kept for signature compatibility — not used for per-room images
     mission: dict,
     strength: Optional[Dict[str, Any]] = None,
+    overview_map: Optional[Path] = None,
+    label_order: Optional[List[int]] = None,
 ) -> str:
     """Render the full module HTML for an infestation mission."""
     title   = mission.get("title", "Unknown Infestation")
@@ -972,7 +1052,10 @@ def render_infestation_module(
     )
 
     by_id     = {r.room_id: r for r in layout.rooms}
-    rooms_seq = [by_id[rid] for rid in layout.room_sequence if rid in by_id]
+    _lo       = label_order or layout.room_sequence or [r.room_id for r in layout.rooms]
+    rooms_seq = [by_id[rid] for rid in _lo if rid in by_id]
+    # Map room_id → letter label (A, B, C…)
+    room_label: Dict[int, str] = {rid: chr(ord("A") + i) for i, rid in enumerate(_lo)}
 
     # ── Monster stat card (reusable) ──
     def _stat_card(m: dict) -> str:
@@ -1011,6 +1094,30 @@ def render_infestation_module(
             f'CR and infestation pressure are tuned from this read.</div>'
         )
 
+    # Overview map HTML — labeled image if available, ASCII fallback always shown
+    overview_map_html = ""
+    if overview_map and overview_map.exists():
+        overview_map_html = (
+            f'<img class="inf-room-map" style="max-height:520px;margin-bottom:6px;" '
+            f'src="maps/{_esc(overview_map.name)}" alt="Dungeon overview map with area labels">'
+            f'<p style="font-size:11px;color:#888;margin:0 0 14px;">Areas A–{chr(ord("A")+len(rooms_seq)-1)} '
+            f'correspond to room descriptions below.</p>'
+        )
+
+    # Area legend — one line per room: A — Sewer Junction (heavy)
+    _boss_tag  = '  <em style="color:#8a1a1a">[Boss]</em>'
+    _entry_tag = '  <em style="color:#2a6a2a">[Entry]</em>'
+    legend_rows = "".join(
+        '<tr>'
+        f'<td style="font-weight:700;padding:2px 10px 2px 0;color:var(--faction);">{room_label.get(r.room_id, "?")}</td>'
+        f'<td style="padding:2px 0;">{_esc(r.room_type.title())}'
+        + (_boss_tag if r.is_boss else "")
+        + (_entry_tag if r.is_entry else "")
+        + '</td></tr>'
+        for r in rooms_seq
+    )
+    legend_html = f'<table style="font-size:13px;border-collapse:collapse;margin:10px 0 18px;">{legend_rows}</table>'
+
     overview_html = f"""
 <div class="chapter-header">
   <div class="ch-label">{_esc(title)}</div>
@@ -1018,7 +1125,7 @@ def render_infestation_module(
 </div>
 <h1>{_esc(title)}</h1>
 <p><strong>Type:</strong> {layout.subtype.title()} infestation &nbsp;|&nbsp;
-<strong>Rooms:</strong> {len(layout.rooms)} &nbsp;|&nbsp;
+<strong>Areas:</strong> {len(layout.rooms)} &nbsp;|&nbsp;
 <strong>Faction:</strong> {_esc(faction)}</p>
 
 {scaling_html}
@@ -1026,8 +1133,15 @@ def render_infestation_module(
 <h2>Infestation Overview</h2>
 <p>{_esc(monsters.get('infestation_note',''))}</p>
 
-<h2>ASCII Layout Map</h2>
-<div class="inf-ascii">{_esc(layout.ascii_map)}</div>
+{overview_map_html}
+
+<h2>Area Legend</h2>
+{legend_html}
+
+<details style="margin:10px 0 20px;">
+  <summary style="cursor:pointer;font-size:12px;color:#888;">ASCII layout (DM reference)</summary>
+  <div class="inf-ascii">{_esc(layout.ascii_map)}</div>
+</details>
 
 <h2>Monster Roster</h2>
 <h3>Variants (weakest → strongest)</h3>
@@ -1035,13 +1149,15 @@ def render_infestation_module(
 <h3>Boss: {_esc(boss.get('name','?'))}</h3>
 {boss_card}
 <hr>
-<h2>Room Descriptions</h2>
+<h2>Area Descriptions</h2>
 """
 
     # ── Room cards ──
     room_cards = []
     for room in rooms_seq:
-        rc = room_contents.get(room.room_id, {})
+        rc  = room_contents.get(room.room_id, {})
+        lbl = room_label.get(room.room_id, "?")
+
         badges = ""
         if room.is_entry: badges += '<span class="inf-badge inf-badge-entry">Entry</span>'
         if room.is_boss:  badges += '<span class="inf-badge inf-badge-boss">Boss</span>'
@@ -1050,10 +1166,10 @@ def render_infestation_module(
 
         den_css = f'inf-den-{room.monster_density}'
 
-        # Map image
-        map_path = room_maps.get(room.room_id)
+        # No per-room map images — overview handles spatial reference
+        map_path = None
         map_html = ""
-        if map_path:
+        if False:  # placeholder — kept for future per-room map support
             preview = map_path.with_name(f"{map_path.stem}_pretty{map_path.suffix}")
             if not preview.exists():
                 preview = map_path.with_name(f"{map_path.stem}_nice{map_path.suffix}")
@@ -1073,8 +1189,9 @@ def render_infestation_module(
 
         # Hazard
         hazard_html = ""
-        if rc.get("hazard"):
-            hazard_html = f'<div class="inf-hazard">⚠️ Hazard: {_esc(rc["hazard"])}</div>'
+        hazard_val = rc.get("hazard")
+        if hazard_val and str(hazard_val).strip().lower() not in ("none", "null", "n/a", "-"):
+            hazard_html = f'<div class="inf-hazard">⚠️ Hazard: {_esc(hazard_val)}</div>'
 
         # Boss enhancement
         boss_enhancement_html = ""
@@ -1098,7 +1215,7 @@ def render_infestation_module(
         room_cards.append(f"""
 <div class="inf-room" id="room-{room.room_id}">
   <div class="inf-room-header">
-    <span class="inf-room-num">R{room.room_id:02d}</span>
+    <span class="inf-room-num">Area {lbl}</span>
     <span class="inf-room-name">{_esc(rc.get('name', room.room_type.title()))}</span>
     <span class="inf-room-badges">{badges}</span>
   </div>
@@ -1116,7 +1233,7 @@ def render_infestation_module(
   </div>
   <div class="inf-section">
     <div class="inf-section-label">Monsters</div>
-    <div class="inf-monster-block">{_esc(rc.get('monsters','None.'))}</div>
+    <div class="inf-monster-block">{_esc(_format_monsters(rc.get('monsters'), room, monsters))}</div>
   </div>
   {(f'<div class="inf-section"><div class="inf-section-label">Room Features</div>{feat_html}</div>') if feat_html else ''}
   <div class="inf-section">
@@ -1133,7 +1250,46 @@ def render_infestation_module(
   {boss_enhancement_html}
 </div>""")
 
-    content = overview_html + "\n".join(room_cards)
+    # Room progress tracker — interactive HTML checkboxes for session use
+    tracker_rows = "".join(
+        f'<label style="display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer;">'
+        f'<input type="checkbox" style="width:16px;height:16px;cursor:pointer;"> '
+        f'<span style="font-family:monospace;font-size:13px;">Area {room_label.get(r.room_id, str(r.room_id))} — '
+        f'{_esc(room_contents.get(r.room_id, {}).get("name", r.room_type.title()))}</span>'
+        f'</label>'
+        for r in layout.rooms
+    )
+    tracker_html = f"""
+<div style="border:2px solid #c8b89a;border-radius:8px;margin:20px 0;padding:16px 20px;background:#fdfaf5;">
+  <h2 style="margin:0 0 12px;font-size:14px;text-transform:uppercase;letter-spacing:.1em;color:#555;">
+    Session Tracker
+  </h2>
+  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:2px 24px;margin-bottom:12px;">
+    {tracker_rows}
+  </div>
+  <div style="margin-top:8px;">
+    <div style="font-size:12px;text-transform:uppercase;color:#888;margin-bottom:4px;">Session Notes</div>
+    <textarea rows="4" style="width:100%;font-family:inherit;font-size:13px;padding:8px;border:1px solid #ddd;border-radius:4px;resize:vertical;"
+      placeholder="Rooms cleared, bypassed monsters, hazards triggered, treasure recovered, unresolved lair effects..."></textarea>
+  </div>
+  <div style="margin-top:6px;display:flex;gap:12px;flex-wrap:wrap;">
+    <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+      <input type="checkbox"> Boss encountered
+    </label>
+    <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+      <input type="checkbox"> Boss defeated
+    </label>
+    <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+      <input type="checkbox"> Objective complete
+    </label>
+    <label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+      <input type="checkbox"> Retreat triggered
+    </label>
+  </div>
+</div>"""
+
+    from src.treasure import loot_card as _loot_card
+    content = overview_html + tracker_html + "\n".join(room_cards) + _loot_card(mission)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1329,6 +1485,7 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
     from src.mission_builder.mimir_module import (
         create_module as mimir_create,
         enrich_monsters as mimir_monsters,
+        enrich_mission_loot as mimir_loot,
         push_documents as mimir_docs,
         upload_map as mimir_map,
         render_mimir_section,
@@ -1392,11 +1549,24 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
                     for _e in _enemy_input:
                         if not _e.get("name"):
                             continue
+                        # Curated monsters are already on DDB with their real stats.
+                        # Re-pushing would just create a second, worse copy.
+                        if _e.get("ddb_url"):
+                            logger.debug(f"[DDB_HB] Already on DDB, skipping: {_e['name']!r}")
+                            continue
                         _cr = str(_e.get("cr", "1"))
                         try:
                             _cr_num = float(_cr.replace("1/8","0.125").replace("1/4","0.25").replace("1/2","0.5"))
                         except Exception:
                             _cr_num = 1.0
+                        if _e.get("statblock"):
+                            _prebuilt = dict(_e["statblock"])
+                            try:
+                                await _ddb_push(_e, cr_val=_cr, statblock=_prebuilt)
+                                logger.info(f"[DDB_HB] Direct push (curated): {_e['name']!r} CR {_cr}")
+                            except Exception as _de:
+                                logger.warning(f"[DDB_HB] Direct push failed for {_e.get('name')!r}: {_de}")
+                            continue
                         try:
                             from src.mission_builder.monster_stat_gen import build_statblock
                             _prebuilt = build_statblock(
@@ -1483,48 +1653,27 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
                 _docs.append({"title": rc.get("name", f"Room {rid}"), "type": "read_aloud", "content": desc})
         await mimir_docs(mimir_module_id, _docs)
 
-    # 4. A1111 maps (if enabled)
-    room_maps: Dict[int, Path] = {}
+    # 4. Overview map — pull one library map by subtype and annotate with A/B/C… labels
+    label_order: List[int] = layout.room_sequence or [r.room_id for r in layout.rooms]
+    overview_map: Optional[Path] = None
+    room_maps: Dict[int, Path] = {}   # kept for HTML renderer signature compatibility
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            logger.info("[INFEST] Generating room maps...")
-            lora = os.getenv("A1111_MAP_LORA_DUNGEON", "EnvyFluxDungeonMap01")
-            lora_w = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-            map_attempts = max(1, int(os.getenv("INFESTATION_ROOM_MAP_ATTEMPTS", "3")))
-            retry_delay = max(1, int(os.getenv("INFESTATION_ROOM_MAP_RETRY_DELAY", "45")))
-            by_id = {r.room_id: r for r in layout.rooms}
-            for rid in layout.room_sequence:
-                room = by_id.get(rid)
-                if not room:
-                    continue
-                rc = room_contents.get(rid, {})
-                path = None
-                for attempt in range(1, map_attempts + 1):
-                    path = await generate_room_map(room, rc, layout, out_dir, lora, lora_w)
-                    if path:
-                        break
-                    if attempt < map_attempts:
-                        logger.info(
-                            f"[INFEST] Room map R{rid} not ready "
-                            f"(attempt {attempt}/{map_attempts}); retrying in {retry_delay}s"
-                        )
-                        await asyncio.sleep(retry_delay)
-                if path:
-                    room_maps[rid] = path
-                    # Mimir: upload first map per module (boss room preferred)
-                    if mimir_module_id and room.is_boss:
-                        await mimir_map(mimir_module_id, path, map_name=f"Boss: {room.room_type}")
-                else:
-                    logger.warning(f"[INFEST] Room map unavailable after {map_attempts} attempt(s): R{rid}")
-                await asyncio.sleep(1)
+        logger.info("[INFEST] Pulling and annotating overview map from battle_maps_library...")
+        overview_map = pull_and_annotate_overview(layout, label_order, out_dir)
+        if overview_map:
+            logger.info(f"[INFEST] Overview map annotated: {overview_map.name}")
+            if mimir_module_id:
+                await mimir_map(mimir_module_id, overview_map, map_name="Dungeon Overview")
         else:
-            logger.warning("[INFEST] A1111 not available — skipping maps")
+            logger.warning("[INFEST] No library map available for overview — module will have no map")
 
     # 5. Module HTML
     logger.info("[INFEST] Rendering module HTML...")
-    module_html = render_infestation_module(layout, monsters, room_contents, room_maps, mission, strength)
+    module_html = render_infestation_module(layout, monsters, room_contents, room_maps, mission, strength,
+                                            overview_map=overview_map, label_order=label_order)
     # Append Mimir stat-block reference section
-    module_html += render_mimir_section(enriched_enemies, [], mimir_module_id or "")
+    _loot_rewards = await mimir_loot(mimir_module_id or "", mission)
+    module_html += render_mimir_section(enriched_enemies, _loot_rewards, mimir_module_id or "")
     module_path = out_dir / "module.html"
     module_path.write_bytes(module_html.encode("utf-8"))
 
@@ -1578,7 +1727,8 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
     write_component(out_dir, "players_guide", "Players Guide", title, faction, players_md)
     write_component(out_dir, "chart_pack", "Chart Pack", title, faction, chart_md)
     write_component(out_dir, "session", "Run Session", title, faction, session_md)
-    maps_name = write_maps_page(out_dir, title, faction, list(room_maps.values()))
+    actual_maps = [p for p in [overview_map] if p]
+    maps_name = write_maps_page(out_dir, title, faction, actual_maps)
     box_components = component_links(has_maps=bool(maps_name))
 
     # 6. Index HTML — needed by the Flask /modules/<slug>/ route
@@ -1594,7 +1744,7 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
             chapters=[],
             components=component_links,
             chart_pack=None,
-            map_count=len(room_maps),
+            map_count=len(actual_maps),
         )
         index_path = out_dir / "index.html"
         index_path.write_text(index_html, encoding="utf-8")
@@ -1604,8 +1754,8 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
 
     # 7. Write module_slug back to DB
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="INFEST")
     except Exception as _e:
         logger.warning(f"[INFEST] Could not write module_slug: {_e}")
 
@@ -1616,5 +1766,5 @@ async def build_infestation_module(mission: dict, out_dir: Optional[Path] = None
             if f.is_file():
                 zf.write(f, arcname=f.relative_to(out_dir.parent))
 
-    logger.info(f"[INFEST] Complete: {title!r} → {out_dir.name} ({len(layout.rooms)} rooms, {len(room_maps)} maps)")
+    logger.info(f"[INFEST] Complete: {title!r} → {out_dir.name} ({len(layout.rooms)} rooms, {len(actual_maps)} maps)")
     return index_path

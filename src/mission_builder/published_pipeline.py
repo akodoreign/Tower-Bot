@@ -34,8 +34,10 @@ def _safe_filename(text: str, maxlen: int = 50) -> str:
     return (safe or "mission")[:maxlen]
 
 
-def _make_output_dir(title: str) -> Path:
-    out = OUTPUT_BASE / f"{_safe_filename(title)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+def _make_output_dir(title: str, mission_id: int | None = None) -> Path:
+    ts  = datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]  # include microseconds
+    mid = f"_id{mission_id}" if mission_id else ""
+    out = OUTPUT_BASE / f"{_safe_filename(title)}{mid}_{ts}"
     out.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -70,6 +72,51 @@ def _contact_parts(mission: dict) -> tuple[str, str, str]:
     return _clean(name), _clean(rest) or "the mission board", _clean(detail)
 
 
+def _pick_opposing_faction(hiring_faction: str) -> str:
+    """
+    Return the most narratively credible opposing faction using DB data.
+    Priority: declared rival → hostile/negative rep → any different faction.
+    """
+    try:
+        from src.db_api import raw_query
+
+        # 1. Declared rivals in faction_affiliations
+        if hiring_faction:
+            rows = raw_query(
+                "SELECT guild_name FROM faction_affiliations "
+                "WHERE faction_name = %s AND affiliation_type IN ('rival','antagonist') "
+                "ORDER BY RAND() LIMIT 1",
+                (hiring_faction,),
+            ) or []
+            if rows and rows[0].get("guild_name"):
+                return rows[0]["guild_name"]
+
+        # 2. Hostile-tier or negative-rep factions
+        rows = raw_query(
+            "SELECT faction_name FROM faction_reputation "
+            "WHERE (tier IN ('Hostile','Enemy') OR reputation_score < -5) "
+            "AND faction_name NOT LIKE %s "
+            "AND faction_name NOT LIKE '%[%' AND faction_name != 'Unknown' "
+            "ORDER BY reputation_score ASC, RAND() LIMIT 1",
+            (f"%{hiring_faction}%" if hiring_faction else "%%",),
+        ) or []
+        if rows and rows[0].get("faction_name"):
+            return rows[0]["faction_name"]
+
+        # 3. Any other faction
+        rows = raw_query(
+            "SELECT faction_name FROM faction_reputation "
+            "WHERE faction_name != %s AND faction_name NOT LIKE '%[%' "
+            "ORDER BY RAND() LIMIT 1",
+            (hiring_faction or "",),
+        ) or []
+        if rows and rows[0].get("faction_name"):
+            return rows[0]["faction_name"]
+    except Exception:
+        pass
+    return "Independent Opposition"
+
+
 def _mission_seed(mission: dict) -> dict:
     title = _clean(mission.get("title") or "Untitled Contract")
     faction = _clean(mission.get("faction") or "Independent")
@@ -91,7 +138,7 @@ def _mission_seed(mission: dict) -> dict:
         "contact_location": contact_location,
         "contact_detail": contact_detail,
         "reward": _clean(mission.get("reward") or "See contract"),
-        "opposing_faction": _clean(mission.get("opposing_faction") or "None"),
+        "opposing_faction": _clean(mission.get("opposing_faction") or _pick_opposing_faction(faction)),
     }
 
 
@@ -218,6 +265,19 @@ def _extract_json_object(text: str) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With a
+    fixed num_ctx, Ollama silently truncates either an oversized prompt or the
+    long reply (yielding empty/unparseable output -> deterministic scaffold).
+    Only raises; capped at 32k. Local to this pipeline by the no-shared-helpers
+    rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _generate_blueprint(ctx: dict) -> Optional[dict]:
     """
     Ask the local model for a bounded adventure blueprint.
@@ -327,7 +387,7 @@ Requirements:
                 "stream": False,
                 "options": {
                     "num_predict": int(os.getenv("MODULE_BLUEPRINT_TOKENS", "1600")),
-                    "num_ctx": 8192,
+                    "num_ctx": _fit_ctx(prompt, int(os.getenv("MODULE_BLUEPRINT_TOKENS", "1600"))),
                     "temperature": 0.75,
                     "think": False,
                 },
@@ -380,108 +440,17 @@ def _scene_data(ctx: dict) -> list[dict]:
     enemy = ctx["enemy"]
     mtype = ctx.get("mission_type", "").lower()
 
-    # ── Scene 1 read-aloud: varies by mission type ──────────────────
+    # ── Scene 1 read-aloud: 10+ variants per type, DB-fed ──────────
+    from src.mission_builder.read_aloud_library import scene_read_aloud as _ra
     def _s1_read() -> str:
-        if any(w in mtype for w in ("sabotage", "destroy", "disable")):
-            return (
-                f"{contact} spreads a rough diagram across the table without greeting you. "
-                f"Three points are circled in red. One of them is already crossed out. "
-                f"'The window is closing,' they say, without looking up."
-            )
-        if any(w in mtype for w in ("escort", "protect", "guard")):
-            return (
-                f"{contact} is already watching the door when you arrive. The person they want moved "
-                f"sits in the corner with their back to the wall, not eating. "
-                f"The contract on the table has no destination written on it — only a time."
-            )
-        if any(w in mtype for w in ("recover", "retrieve", "heist", "theft", "steal")):
-            return (
-                f"{contact} slides a folded floor plan across the table before you've sat down. "
-                f"Two rooms are marked: one where the thing is, one where the guards change shift. "
-                f"'You have until the second bell,' they say. 'After that it moves.'"
-            )
-        if any(w in mtype for w in ("courier", "delivery", "transport")):
-            return (
-                f"{contact} sets a sealed package on the table between you. It has no address — "
-                f"only a symbol pressed into the wax that you're not meant to recognise. "
-                f"'Don't open it. Don't lose it. Don't be seen with it.' That's the whole brief."
-            )
-        if any(w in mtype for w in ("investigation", "interrogat", "find", "locate", "missing")):
-            return (
-                f"{contact} doesn't offer you a seat. They push a page of notes across the table "
-                f"and let you read it while they watch your face for a reaction. "
-                f"Most of the names have been crossed out. One is circled twice."
-            )
-        if any(w in mtype for w in ("bounty", "hunt", "assassin", "kill", "eliminate")):
-            return (
-                f"{contact} shows you one thing: a face. No name, no dossier, no reason. "
-                f"The coin on the table is real enough. So is the warning at the bottom of the contract: "
-                f"'This person is already running.'"
-            )
-        if any(w in mtype for w in ("rift", "arcane", "magical", "containment")):
-            return (
-                f"{contact} has burn marks on their left hand they're pretending not to favour. "
-                f"The diagram they show you is half equations, half apology. "
-                f"'It opened three nights ago,' they say. 'We don't know what came through.'"
-            )
-        if any(w in mtype for w in ("battle", "assault", "attack", "raid")):
-            return (
-                f"{contact} is calm in the way people get when they've already accepted the outcome. "
-                f"They lay out a battle sketch — three approach vectors, two of them already compromised. "
-                f"'They'll come in waves,' they say. 'The first one is just to count your swords.'"
-            )
-        if any(w in mtype for w in ("defense", "defend", "hold", "siege", "protect")):
-            return (
-                f"{contact} has a map of the location pinned to the wall with a blade through the centre. "
-                f"Red marks ring three entry points. 'They'll probe first,' they say. "
-                f"'Hit the soft spot in the second push. The third wave is the one that kills you if you let it.'"
-            )
-        # Default — contract handoff, generic but not identical every time
-        return (
-            f"{contact} waits at the far end of a table no one else is sitting at. "
-            f"The contract is already signed on their side. They slide it across without preamble. "
-            f"One clause near the bottom has been rewritten — the ink is still damp."
-        )
-
-    # ── Scene 3 read-aloud: varies by mission type ──────────────────
+        return _ra("s1", mission_type=mtype, contact=contact,
+                   faction=ctx.get("faction",""), title=ctx.get("title",""),
+                   location=sites.get("contract",""))
+    # ── Scene 3 read-aloud: 10+ variants per type, DB-fed ──────────
     def _s3_read() -> str:
-        if any(w in mtype for w in ("escort", "protect", "guard")):
-            return (
-                f"The route was supposed to be clear. It isn't. "
-                f"Something has been moved to block the natural path through, and whoever moved it "
-                f"is still close enough that you can hear them breathing."
-            )
-        if any(w in mtype for w in ("courier", "delivery", "transport")):
-            return (
-                f"The handoff point has company that wasn't invited. "
-                f"Someone got here first — not to receive the package, but to intercept it. "
-                f"The city goes quiet the way it does when it knows something is about to break."
-            )
-        if any(w in mtype for w in ("investigation", "find", "locate", "missing")):
-            return (
-                f"The lead that seemed solid has a shadow behind it. "
-                f"Someone has been following the same trail, and they're not interested in answers — "
-                f"they're interested in making sure you stop asking questions."
-            )
-        if any(w in mtype for w in ("battle", "assault", "attack", "raid")):
-            return (
-                f"The first contact is light — too light. "
-                f"A handful of fighters, hitting hard and pulling back before the party can press. "
-                f"Somewhere behind them, something larger is still getting into position."
-            )
-        if any(w in mtype for w in ("defense", "defend", "hold", "siege")):
-            return (
-                f"They come without warning — not a charge but a probe. "
-                f"Scattered fighters testing the edges, counting how many swords swing back. "
-                f"They're not trying to win yet. They're learning where it hurts."
-            )
-        # Default — ambush on a route
-        return (
-            f"The route narrows until conversation becomes a liability. "
-            f"A lantern has been left burning where no one should need light, "
-            f"and boot marks overlap in deliberate confusion. "
-            f"Then the city goes quiet in the way it does before violence."
-        )
+        return _ra("s3", mission_type=mtype, contact=contact,
+                   faction=ctx.get("faction",""), title=ctx.get("title",""),
+                   location=sites.get("route",""))
 
     return [
         {
@@ -503,11 +472,10 @@ def _scene_data(ctx: dict) -> list[dict]:
         {
             "name": "The Market Remembers",
             "location": sites["leads"],
-            "read": (
-                f"{sites['leads']} is busy enough to hide a crime and narrow enough to remember one. The air carries "
-                f"old smoke, wet stone, and the metallic tang of recent work. People glance away when the party "
-                f"mentions {title}, but nobody looks surprised."
-            ),
+            "read": _ra("s2", mission_type=mtype, contact=contact,
+                        faction=ctx.get("faction",""), title=title,
+                        location=sites.get("leads",""),
+                        extra={"leads": sites.get("leads","")}),
             "notes": [
                 "This area gives the players three directions. They only need two successes to reach the next scene.",
                 "Failure should cost time, attention, or resources, never stop the adventure.",
@@ -789,6 +757,29 @@ def _players_guide_markdown(ctx: dict) -> str:
     )
 
 
+def _loot_table_markdown(ctx: dict) -> str:
+    try:
+        from src.treasure import roll_treasure, format_treasure_for_discord
+        pkg = roll_treasure(cr=ctx.get("cr", 5), tier=ctx.get("tier", "standard"))
+        ctx["_treasure_pkg"] = pkg
+        ec = pkg["ec"]
+        lines = [f"**{ec:,} EC** (contract reward)"]
+        for item in pkg.get("items", []):
+            ch = f" ({item['charges']})" if item.get("charges") and item["charges"] != "Permanent" else ""
+            lines.append(f"- {item['name']}{ch} — {item.get('effect','')}")
+        for gem in pkg.get("gems", []):
+            lines.append(f"- {gem['name']} — {gem.get('effect','')}")
+        if pkg.get("magic"):
+            m = pkg["magic"]
+            lines.append(f"- {m['name']} ({m.get('rarity','').title()} {m.get('item_type','')}) — {m.get('effect','')}")
+        if pkg.get("mimir"):
+            m = pkg["mimir"]
+            lines.append(f"- {m['name']} ({m.get('rarity','').title()}, from Mimir) — {m.get('effect','')}")
+        return "## Loot\n" + "\n".join(lines)
+    except Exception as e:
+        return f"## Loot\n- {ctx.get('reward', 'Contract reward as agreed.')}"
+
+
 def _chart_pack_markdown(ctx: dict) -> str:
     budget = get_encounter_budget(ctx["cr"])
     rumors = (ctx.get("rumors") or [])[:8] or [
@@ -815,7 +806,8 @@ def _chart_pack_markdown(ctx: dict) -> str:
         f"| 4 | Rival crew arrives | They want the same objective for a different employer. |\n"
         f"| 5 | Structural hazard | Each round, one area becomes difficult terrain. |\n"
         f"| 6 | The truth is worse | Add one moral cost to the cleanest solution. |\n\n"
-        f"## Rewards\n"
+        + "\n\n" + _loot_table_markdown(ctx)
+        + f"\n\n## Rewards\n"
         f"- Contract reward: {ctx['reward']}.\n"
         f"- Bonus: advantage on the next social check with {ctx['faction']} if the truth is handled discreetly.\n"
         f"- Unique find: a coded token, damaged key, ritual splinter, or signed ledger page tied to {ctx['title']}.\n"
@@ -878,6 +870,8 @@ def _map_manifest(ctx: dict, scenes: list[dict]) -> list[dict]:
             "name":         override.get("name") or scene["location"],
             "type":         map_type,
             "mission_type": ctx.get("mission_type", ""),
+            "district":     ctx.get("primary_location", ""),
+            "area":         ctx.get("primary_location", ""),
             "description":  scene["read"],
             "size":         "30x30",
             "features":     features,
@@ -937,7 +931,8 @@ async def generate_published_module(mission: dict, player_name: str = "") -> Opt
     ctx["enemy"] = _enemy_name(seed["mission_type"], seed["opposing_faction"] if seed["opposing_faction"] != "None" else seed["faction"])
     ctx["format_guide"] = _load_format_guide()
 
-    out_dir = _make_output_dir(ctx["title"])
+    _mid = mission.get("id") or mission.get("mission_id")
+    out_dir = _make_output_dir(ctx["title"], mission_id=int(_mid) if _mid else None)
     logger.info(f"[PUBLISHED] Building table-first module: {ctx['title']!r} -> {out_dir}")
 
     blueprint = await _generate_blueprint(ctx)
@@ -974,6 +969,27 @@ async def generate_published_module(mission: dict, player_name: str = "") -> Opt
     except Exception as _e:
         logger.warning(f"[PUBLISHED] Scene dialog injection failed: {_e}")
 
+    # NPC knowledge cards — one card per named NPC across all scenes
+    try:
+        from src.mission_builder.npc_knowledge_cards import build_npc_cards_html
+        all_npc_lines: list[str] = []
+        for sc in scenes:
+            all_npc_lines.extend(sc.get("npcs", []))
+        extra = [n for n in [ctx.get("contact"), ctx.get("enemy")] if n]
+        cards_html = build_npc_cards_html(all_npc_lines, ctx, extra_names=extra)
+        if cards_html:
+            _npc_page_html = render_component(
+                "NPC Reference",
+                ctx["title"],
+                "",
+                ctx["faction"],
+            ).replace("</body>", cards_html + "</body>")
+            (out_dir / "npcs.html").write_text(_npc_page_html, encoding="utf-8")
+            component_links.append(("npcs", "npcs.html"))
+            logger.info(f"[PUBLISHED] NPC knowledge cards written")
+    except Exception as _e:
+        logger.warning(f"[PUBLISHED] NPC knowledge cards failed: {_e}")
+
     manifest = _map_manifest(ctx, scenes)
     manifest_path = out_dir / "maps_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -996,6 +1012,19 @@ async def generate_published_module(mission: dict, player_name: str = "") -> Opt
             map_paths = await _pass5_generate_maps({"maps": manifest_path}, ctx["title"], out_dir)
         except Exception as e:
             logger.warning(f"[PUBLISHED] Optional map generation failed: {e}")
+
+    # If no generated maps, pull one from battle_maps_library (always available)
+    if not map_paths:
+        try:
+            from src.battle_map_library import copy_library_map_for_mission
+            district = ctx.get("district") or ""
+            mtype    = (ctx.get("mission_type") or ctx.get("type") or "").lower()
+            lib_paths = copy_library_map_for_mission(out_dir, district_slug=district, mission_type=mtype)
+            if lib_paths:
+                map_paths = lib_paths
+                logger.info(f"[PUBLISHED] Library map copied: {[p.name for p in lib_paths]}")
+        except Exception as e:
+            logger.warning(f"[PUBLISHED] Library map copy failed: {e}")
 
     # Rewrite maps.html now that we know which PNGs were actually generated
     (out_dir / "maps.html").write_text(
@@ -1038,7 +1067,7 @@ async def generate_published_module(mission: dict, player_name: str = "") -> Opt
         chapters=[],
         components=component_links,
         chart_pack=None,
-        map_count=len(map_paths) or len(manifest),
+        map_count=len(map_paths),
     )
     index_path = out_dir / "index.html"
     index_path.write_text(index_html, encoding="utf-8")
@@ -1051,11 +1080,8 @@ async def generate_published_module(mission: dict, player_name: str = "") -> Opt
 
     # Write module_slug back to missions table so the dashboard can link directly
     try:
-        from src.db_api import raw_execute as _rx
-        _rx(
-            "UPDATE missions SET module_slug=%s WHERE title=%s",
-            (out_dir.name, ctx["title"]),
-        )
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="PUBLISHED")
         logger.info(f"[PUBLISHED] module_slug '{out_dir.name}' written to missions DB")
     except Exception as _e:
         logger.warning(f"[PUBLISHED] Could not write module_slug to DB: {_e}")

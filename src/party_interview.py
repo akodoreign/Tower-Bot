@@ -15,11 +15,13 @@ Flow:
 
 Archival (called from self_learning._study_archive_interviews):
     archive_expired_interviews()
-        → fetch expired rows, append to global_state['interview_archive']
-        → mark archived in DB
+        → mark expired rows archived=1 in party_interviews
+    archived_interviews() / interview_corpus_size()
+        → read the research corpus back off the table
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import asyncio
 import json
@@ -98,12 +100,9 @@ def pick_sponsor(party_profile: Optional[dict]) -> dict:
 
     # 2. Pull from nightly-generated shop/tourism ads
     try:
-        generated = get_global_state("generated_ads") or []
-        if isinstance(generated, str):
-            generated = json.loads(generated)
-        shops = [a for a in generated if a.get("ad_type") in ("shop", "tourism") and a.get("shop_name")]
-        if shops:
-            pick = random.choice(shops)
+        from src.ad_registry import pick_ad
+        pick = pick_ad(ad_types=("shop", "tourism"), require_shop=True)
+        if pick:
             return {
                 "shop_name":  pick["shop_name"],
                 "district":   pick.get("district", "the Undercity"),
@@ -141,7 +140,22 @@ def pick_sponsor(party_profile: Optional[dict]) -> dict:
 
 # ── Interview generation ──────────────────────────────────────────────────────
 
-async def _ask_ollama(prompt: str, system: str = "", timeout: int = 180) -> str:
+def _fit_ctx(prompt: str, reply_tokens: int = 1400) -> int:
+    """Size the context window to the prompt + planned reply.
+
+    An interview prompt grows with the world -- the mission outcome, the party
+    roster, the sponsor dossier. Unsized, Ollama silently truncates and returns
+    a stub, which reads as "the crew had little to say" rather than as a failed
+    call. Only raises; capped at 32k. Local by the no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
+async def _ask_ollama(prompt: str, system: str = "", timeout: int = 180,
+                      reply_tokens: int = 1400) -> str:
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
@@ -153,10 +167,14 @@ async def _ask_ollama(prompt: str, system: str = "", timeout: int = 180) -> str:
             logger.info(f"party_interview: Ollama deferred by resource cop: {decision.reason}")
             return ""
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(OLLAMA_URL, json={
+            resp = await text_post(client, OLLAMA_URL, json={
                 "model": OLLAMA_MODEL,
                 "messages": messages,
                 "stream": False,
+                "options": {
+                    "num_ctx": _fit_ctx(system + prompt, reply_tokens),
+                    "num_predict": reply_tokens,
+                },
             })
             return resp.json().get("message", {}).get("content", "").strip()
     except Exception as e:
@@ -304,44 +322,53 @@ def _save_interview(
 
 
 def archive_expired_interviews() -> int:
+    """Retire interviews past their 7-day window. Returns the count archived.
+
+    This used to ALSO append each interview to a `global_state['interview_archive']`
+    JSON list, which was pure duplication: every field it copied
+    (mission_title, party_name, sponsor_name, epic_score, interview_text,
+    archived_at) is already a column on the very row being updated. The copy was
+    strictly worse than the table -- text truncated to 2000 chars, the list
+    capped at the last 100, and nothing could query it by party or by score.
+    Archiving is a state change on a row, so it is one UPDATE.
     """
-    Called from self_learning nightly.
-    Fetches interviews past their 7-day window, appends to global_state['interview_archive'],
-    and marks them archived. Returns count archived.
-    """
-    from src.db_api import raw_query, raw_execute, get_global_state, set_global_state
+    from src.db_api import raw_query, raw_execute
 
     expired = raw_query(
-        "SELECT id, mission_title, party_name, sponsor_name, interview_text, epic_score "
-        "FROM party_interviews WHERE archived = 0 AND expires_at < NOW()"
+        "SELECT id FROM party_interviews WHERE archived = 0 AND expires_at < NOW()"
     ) or []
-
     if not expired:
         return 0
 
-    archive = get_global_state("interview_archive") or []
-    if isinstance(archive, str):
-        try: archive = json.loads(archive)
-        except: archive = []
-
     for row in expired:
-        archive.append({
-            "mission_title": row.get("mission_title", ""),
-            "party_name":    row.get("party_name", ""),
-            "sponsor":       row.get("sponsor_name", ""),
-            "epic_score":    row.get("epic_score", 0),
-            "text":          (row.get("interview_text") or "")[:2000],
-            "archived_at":   datetime.now().isoformat(),
-        })
         raw_execute(
             "UPDATE party_interviews SET archived=1, archived_at=NOW() WHERE id=%s",
             (row["id"],),
         )
-
-    # Keep last 100 in global_state
-    archive = archive[-100:]
-    set_global_state("interview_archive", archive)
     return len(expired)
+
+
+def archived_interviews(limit: int = 50) -> list[dict]:
+    """The research corpus: past interviews, newest first.
+
+    The point of archiving was to make these available to mission generation and
+    world-building studies. The JSON list was never read by anything except a
+    line that counted it, so this is the accessor that makes the corpus real.
+    """
+    from src.db_api import raw_query
+    return raw_query(
+        "SELECT id, mission_title, party_name, sponsor_name, sponsor_district, "
+        "interview_text, epic_score, posted_at, archived_at "
+        "FROM party_interviews WHERE archived = 1 "
+        "ORDER BY archived_at DESC, id DESC LIMIT %s",
+        (int(limit),),
+    ) or []
+
+
+def interview_corpus_size() -> int:
+    from src.db_api import raw_query
+    rows = raw_query("SELECT COUNT(*) c FROM party_interviews WHERE archived = 1") or [{"c": 0}]
+    return int(rows[0]["c"])
 
 
 # ── Main entry point ──────────────────────────────────────────────────────────
@@ -380,6 +407,30 @@ async def maybe_trigger_interview(
         if not interview_text:
             logger.warning(f"party_interview: Ollama returned empty for {party_name}")
             return
+
+        # An interview is world-facing prose that gets POSTED and PERSISTED to
+        # party_interviews, so it is exactly the surface the canon guard exists
+        # for: a crew debriefing about a job has every reason to mention a guild
+        # leader, and no business announcing that one was arrested. One retry,
+        # then drop -- a missing interview is a non-event, a fabricated arrest
+        # is not.
+        try:
+            from src.canon_guard import check as _canon_check
+            violations = _canon_check(interview_text)
+            if violations:
+                logger.warning(
+                    "party_interview: draft contradicted standing (%d): %s -- regenerating",
+                    len(violations), violations[0][:150]
+                )
+                interview_text = await generate_interview(outcome, party_profile, sponsor)
+                if not interview_text or _canon_check(interview_text):
+                    logger.error(
+                        f"party_interview: dropped {party_name} interview -- "
+                        f"could not produce a canon-safe draft"
+                    )
+                    return
+        except ImportError:
+            pass
 
         channel = await _get_interview_channel(discord_client)
         message_id = None

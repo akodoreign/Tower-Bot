@@ -15,11 +15,11 @@ Exported:
 """
 
 from __future__ import annotations
+from src.gpu_queue import text_post
 
 import os
 import re
 import json
-import base64
 import random
 import asyncio
 import zipfile
@@ -31,12 +31,16 @@ import httpx
 
 from src.log import logger
 from src.mission_builder.html_renderer import _faction_color, _CSS, _page
-from src.mission_builder.cr_scaling import mission_cr, party_strength as _party_strength
+from src.mission_builder.cr_scaling import (
+    mission_cr,
+    difficulty_band,
+    mission_difficulty,
+    party_strength as _party_strength,
+)
 
 OUTPUT_BASE  = Path(__file__).resolve().parent.parent.parent / "generated_modules"
 OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3-8b-slim:latest")
-A1111_URL    = os.getenv("A1111_URL", "http://127.0.0.1:7860")
 
 # ---------------------------------------------------------------------------
 # Mission type detection
@@ -370,6 +374,19 @@ def _get_faction_contact(faction: str) -> Dict:
 # Ollama helpers
 # ---------------------------------------------------------------------------
 
+def _fit_ctx(prompt: str, reply_tokens: int) -> int:
+    """Size the Ollama context window to the prompt + planned reply. With no
+    num_ctx set, Ollama uses a small default and silently truncates either the
+    oversized prompt or the long reply (yielding empty/unparseable output ->
+    generic fallback). Only raises; capped at 32k. Local to this pipeline by the
+    no-shared-helpers rule."""
+    needed = len(prompt) // 4 + reply_tokens + 768
+    for cand in (8192, 12288, 16384, 24576, 32768):
+        if cand >= needed:
+            return cand
+    return 32768
+
+
 async def _ollama(prompt: str, system: str = "", tokens: int = 1200) -> str:
     messages = []
     if system:
@@ -379,7 +396,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1200) -> str:
         "model":    OLLAMA_MODEL,
         "messages": messages,
         "stream":   False,
-        "options":  {"temperature": 0.85, "num_predict": tokens},
+        "options":  {"temperature": 0.85, "num_predict": tokens, "num_ctx": _fit_ctx(system + prompt, tokens)},
     }
     try:
         from src.resource_cop import wait_for_ollama_turn
@@ -390,7 +407,7 @@ async def _ollama(prompt: str, system: str = "", tokens: int = 1200) -> str:
             return ""
 
         async with httpx.AsyncClient(timeout=180.0) as c:
-            r = await c.post(OLLAMA_URL, json=payload)
+            r = await text_post(c, OLLAMA_URL, json=payload)
             r.raise_for_status()
             return r.json()["message"]["content"].strip()
     except Exception as e:
@@ -500,13 +517,19 @@ Return JSON only:
 async def _generate_item_details(
     faction: str,
     gather_profile: Dict,
-    tier: str,
+    band: str,
 ) -> Dict:
-    """Pick a specific item from the faction's gather list and define quota/stock."""
+    """Pick a specific item from the faction's gather list and define quota/stock.
+
+    `band` is difficulty_band(mission), not the raw tier: FRAGILITY_DC and the
+    quota map below are keyed standard/seasoned/elite/legend, and live tiers
+    ('high-stakes', 'divine', 'rift'...) matched none of them, so every gather
+    job silently used the easiest DC and the smallest quota.
+    """
     item = random.choice(gather_profile["examples"])
     fragility = gather_profile["fragility"]
     dc_table  = FRAGILITY_DC.get(fragility, FRAGILITY_DC["medium"])
-    dc        = dc_table.get(tier, 14)
+    dc        = dc_table.get(band, 14)
 
     skills = GATHER_SKILLS.get(gather_profile["item_category"], ["Investigation", "Perception"])
     primary_skill   = skills[0]
@@ -514,7 +537,7 @@ async def _generate_item_details(
 
     # Quota and stock: stock is quota + 1 to several extras depending on fragility
     quota_map  = {"standard": (3,5), "seasoned": (4,6), "elite": (5,8), "legend": (6,10)}
-    q_lo, q_hi = quota_map.get(tier, (3,5))
+    q_lo, q_hi = quota_map.get(band, (3,5))
     quota      = random.randint(q_lo, q_hi)
 
     # Stock extras: extreme fragility = barely any surplus, low = plenty of room
@@ -548,7 +571,11 @@ Requesting faction: {faction}
 Keep it atmospheric and specific to the location. No JSON — just the description text."""
 
     text = await _ollama(prompt, tokens=200)
-    return text or f"You arrive at {gather_location}. The area is busy but the items should be here somewhere."
+    return text or (
+        f"You reach {gather_location}. Foot traffic, vendors, and the day's noise wash over the place; "
+        f"the {item} the contact wants is here, but scattered - tucked in corners, stalls, and the spots "
+        f"locals would rather you did not poke at. Work the area methodically and watch who is watching you."
+    )
 
 
 async def _generate_debrief_lines(
@@ -587,95 +614,6 @@ No JSON — just the contact's words."""
 # A1111 map
 # ---------------------------------------------------------------------------
 
-async def _check_a1111() -> bool:
-    for attempt in range(1, 11):
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as c:
-                r = await c.get(f"{A1111_URL}/sdapi/v1/progress")
-                if r.status_code == 200:
-                    return True
-        except Exception:
-            pass
-        if attempt < 10:
-            logger.info(f"[GATHER] A1111 not ready (attempt {attempt}/10) — waiting 30s…")
-            await asyncio.sleep(30)
-    logger.warning("[GATHER] A1111 unavailable after 10 attempts")
-    return False
-
-
-# Keyed by keyword — checked in order, most specific first
-_GATHER_LOCATION_STYLES: List[tuple] = [
-    # ── Outdoor open spaces / points of interest ─────────────────────────────
-    ("garden of accord",  "Town Exterior Table Map, sculpted hedgerows, stone pathways, central fountain, diplomatic meeting pavilion, ornamental trees, benches along paths"),
-    ("pantheon walk",     "Town Exterior Table Map, wide ceremonial walkway, shrine alcoves along sides, temple facades flanking, offering braziers, open sky centre"),
-    ("grand forum",       "Town Exterior Table Map, wide stone square, announcement podium at centre, radiating paths, public seating, political notice boards on pillars"),
-    ("promenade",         "Town Exterior Table Map, wide walkway with railings, view platforms, neon signage on adjacent structures, luxury stalls, sky restaurant terraces"),
-    ("sky platform",      "Town Exterior Table Map, elevated deck with railings, sky bridge connectors, luxury vendor stalls, open central space, dome visible above"),
-    ("collapsed plaza",   "Town Exterior Table Map, shattered stone plaza, rubble piles and debris fields, scavenger camp structures, partial walls still standing, dangerous drop zones"),
-    ("rubble field",      "Town Exterior Table Map, dense rubble scatter, collapsed building outlines visible, improvised paths through debris, hazard zones marked"),
-    ("market square",     "Town Exterior Table Map, cobblestone square, permanent stall structures, central well or fountain, alleys radiating outward, crowd flow paths"),
-    ("copper market",     "Town Exterior Table Map, trader stalls in rows, copper-toned awnings, narrow lanes between vendors, scales and crates as scatter"),
-    ("night market",      "top-down night market map, lantern-lit stalls, shadowed alcoves between vendors, narrow passages, evening crowd flow paths"),
-    ("food court",        "top-down outdoor food court map, cooking stall clusters, communal seating area, fire pit at centre, waste collection at edges"),
-    ("spice alley",       "Town Exterior Table Map, spice vendor stalls packed tightly, hanging dried goods, barrels and sacks as scatter, single lane through"),
-    ("cloth row",         "Town Exterior Table Map, fabric stall awnings overhanging lane, bales of cloth, measuring tables, colour-coded vendor sections"),
-    ("neon strip",        "Town Exterior Table Map, wide central strip, tavern and theatre facades, arcade entrances, neon signage positions, crowd flow lanes"),
-    ("the bridges",       "Town Exterior Table Map, multiple elevated walkways connecting platforms, rope bridge sections, guard posts at span entries, vertical drop zones"),
-    ("the fringe",        "Town Exterior Table Map, last permanent structures, monitoring stations, open wasteland beginning at one edge, sparse building scatter"),
-    ("the edge",          "Town Exterior Table Map, settlement ending abruptly, unknown territory beginning, minimal structures, warning markers"),
-    # ── Gardens / parks / green spaces ───────────────────────────────────────
-    ("garden",            "Town Exterior Table Map, cultivated plant beds in geometric patterns, winding gravel paths, stone benches, central water feature or fountain, trellis structures"),
-    ("park",              "Town Exterior Table Map, open grass clearing, mature trees at edges, walking paths, rest areas, small pond, decorative planters"),
-    ("green",             "Town Exterior Table Map, open lawn space, surrounding low buildings, community notice board, paths crossing at centre"),
-    ("grove",             "Town Exterior Table Map, clustered trees in organic arrangement, root-covered ground, dappled clearing at centre, hidden alcoves between trunks"),
-    # ── Plazas / squares / monuments ─────────────────────────────────────────
-    ("plaza",             "Town Exterior Table Map, wide open stone square, central monument or fountain, radiating stone paths, flanking benches, decorative pillars"),
-    ("square",            "Town Exterior Table Map, open cobblestone area, surrounding building facades, central landmark, vendor positions at edges"),
-    ("forum",             "Town Exterior Table Map, large open meeting space, raised dais at one end, tiered seating along sides, public notice boards"),
-    ("courtyard",         "top-down enclosed courtyard map, surrounded by building walls on three or four sides, central open space, well or fountain, gate entry"),
-    ("memorial",          "Town Exterior Table Map, central monument or obelisk, radiating stone paths, name plaques along walls, solemn open space"),
-    ("monument",          "Town Exterior Table Map, large central structure, cleared viewing space around it, low railings, tourist flow paths"),
-    ("amphitheatre",      "Town Exterior Table Map, tiered semicircular seating, central performance stage, multiple entry archways, backstage area"),
-    ("promenade",         "Town Exterior Table Map, long walkway with flanking trees or lights, viewing points, vendor alcoves, decorative paving"),
-    # ── Markets / commercial outdoor ─────────────────────────────────────────
-    ("bazaar",            "Town Exterior Table Map, sprawling vendor tent clusters, winding paths between stalls, central clearing, colour-coded merchant sections"),
-    ("market",            "Town Exterior Table Map, dense vendor stalls, narrow lanes, open central square, crates and barrels as scatter, delivery alleys"),
-    ("dock",              "Town Exterior Table Map, canal edge, moored boats, crane mechanisms, cargo netting, warehouse loading bays, narrow gangways"),
-    # ── Streets / alleys ─────────────────────────────────────────────────────
-    ("alley",             "Town Exterior Table Map, narrow winding passages, refuse alcoves, fire escapes, doorways, drainage gutters, dead-end alcove"),
-    ("street",            "Town Exterior Table Map, cobblestone road, building facades along edges, lamp posts, manhole covers, vendor stalls"),
-    ("row",               "Town Exterior Table Map, terraced building facades, narrow pavement, shop front entries, alley access between buildings"),
-    ("strip",             "Town Exterior Table Map, wide lane, tavern and shop facades, signage positions, crowd flow markers"),
-    # ── Underground / tunnels ────────────────────────────────────────────────
-    ("sewer",             "Dungeon Interior Table Map, brick tunnels, water channels, stone walkways, iron grates, pipes and drains, maintenance catwalks"),
-    ("undercroft",        "Dungeon Interior Table Map, low vaulted ceiling suggested by arch lines, storage alcoves, brick pillars, hidden passages"),
-    ("tunnel",            "Dungeon Interior Table Map, narrow stone passage, branching routes, support beam positions, debris scatter"),
-    ("cave",              "Dungeon Interior Table Map, organic rock walls, stalactite field edges, underground pool, rope bridges, luminescent mushroom clusters"),
-    ("depths",            "Dungeon Interior Table Map, cavern space, rough stone walls, multiple passage exits, natural columns, pooled water"),
-    ("warrens",           "Dungeon Interior Table Map, improvised tunnel network, reclaimed rooms, salvaged material walls, dead ends, hidden chambers"),
-    # ── Interior / buildings ─────────────────────────────────────────────────
-    ("archive",           "Interior Table Map, tall shelving rows, reading tables, card catalogue stations, archive alcoves, single main entrance"),
-    ("vault",             "Interior Table Map, heavy reinforced entry, narrow access corridor, security alcoves, safety deposit rows"),
-    ("laboratory",        "Interior Table Map, experiment tables, reagent shelves, distillation apparatus, specimen jars, containment zone"),
-    ("guild hall",        "Interior Table Map, main hall, notice board wall, meeting table, trophy displays, administrative desk alcoves"),
-    ("guild",             "Interior Table Map, guild space, open working area, member stations, storage alcoves, entry checkpoint"),
-    ("scriptorium",       "Interior Table Map, writing desk rows, ink and scroll storage, illumination stations, quiet alcoves, librarian desk"),
-    ("warehouse",         "Interior Table Map, large storage crates in rows, loading dock, support columns, forklift paths, staging area"),
-    ("foundry",           "Interior Table Map, central forge structures, cooling troughs, material bins, safety exclusion zones, heavy machinery"),
-    ("barracks",          "Interior Table Map, bunk bed rows, weapon racks, armour stands, training mat, officer desk, mess table"),
-    ("hall",              "Interior Table Map, long central space, flanking alcoves or rooms, entrance at one end, stage or dais at other"),
-    ("ruin",              "Town Exterior Table Map, collapsed walls, rubble piles, partial flooring, exposed foundations, overgrown reclamation, debris scatter"),
-]
-
-def _gather_map_style(location: str) -> str:
-    loc_low = location.lower()
-    for key, style in _GATHER_LOCATION_STYLES:
-        if key in loc_low:
-            return style
-    # Default — outdoor city street
-    return "Town Exterior Table Map, cobblestone road, building facades, lamp posts, vendor stalls, crowd flow paths"
-
-
 async def _generate_gather_map(
     gather_location: str,
     item: str,
@@ -683,94 +621,14 @@ async def _generate_gather_map(
     out_dir: Path,
 ) -> Optional[Path]:
     out = out_dir / "gather_map.png"
-    import re
-    map_style = _gather_map_style(gather_location)
-    # Strip SD1.5 LoRA prefix tokens (meaningless to Flux)
-    map_style = re.sub(r'(?:Big |Small )?(?:[\w]+ )*?Table Map[, ]+', '', map_style, count=1, flags=re.IGNORECASE).strip(', ')
-    is_dungeon = "dungeon" in map_style.lower()
-    lora_name = os.getenv("A1111_MAP_LORA_DUNGEON" if is_dungeon else "A1111_MAP_LORA_TOWN",
-                           "EnvyFluxDungeonMap01" if is_dungeon else "EnvyFluxFantasyTownMap01")
-    lora_weight = float(os.getenv("A1111_MAP_LORA_WEIGHT", "0.8"))
-    triggers = os.getenv("A1111_MAP_DUNGEON_TRIGGERS" if is_dungeon else "A1111_MAP_TOWN_TRIGGERS",
-                          "detailed, map, dungeon" if is_dungeon else "detailed, map, village")
-
-    faction_tint = {
-        "Wardens of Ash":   "grey stone utilitarian aesthetic, practical district",
-        "Patchwork Saints": "community district, mismatched colourful signs, lived-in",
-        "Wizards Tower":    "arcane district, glowing rune markers, restricted zone signage",
-        "Argent Blades":    "professional district, mercenary quarter, weapons visible in shops",
-        "Obsidian Lotus":   "shadow district, minimal signage, concealed entry points",
-        "Glass Sigil":      "wealth district, elegant facades, clean streets",
-        "Serpent Choir":    "hidden district, cult markings barely visible, dim lighting",
-        "Iron Fang Consortium": "industrial district, warehouse row, heavy machinery marks",
-    }.get(faction, "neutral city district")
-
-    positive = ", ".join(filter(None, [
-        f"<lora:{lora_name}:{lora_weight}>",
-        triggers,
-        map_style,
-        gather_location,
-        faction_tint,
-        "high fantasy cyberpunk fusion, wealth-stratified technology",
-        "multiple entry and exit paths, scatter objects, points of interest clearly marked",
-    ]))
-    negative = "characters, people, isometric, perspective, watermark, text"
-
-    payload = {
-        "prompt":          positive,
-        "negative_prompt": negative,
-        "width":           1024,
-        "height":          1024,
-        "steps":           20,
-        "cfg_scale":       1.0,
-        "sampler_name":    "Euler",
-        "seed":            -1,
-    }
-
-    _map_ckpt = os.getenv("A1111_MAP_CHECKPOINT", "")
-    if _map_ckpt:
-        override: dict = {"sd_model_checkpoint": _map_ckpt}
-        payload["override_settings"] = override
-        payload["override_settings_restore_afterwards"] = True
-    max_map_attempts = 10
-    for map_attempt in range(1, max_map_attempts + 1):
-        try:
-            from src.news_feed import a1111_lock
-            from src.resource_cop import wait_for_a1111_turn
-            decision = await wait_for_a1111_turn("gather_map", max_wait_seconds=60)
-            if not decision.run_now:
-                logger.info(f"[GATHER] A1111 deferred by resource cop: {decision.reason}")
-                from src.mission_builder.vtt_renderer import save_vtt_battlemap
-                save_vtt_battlemap(out, None, context={"title": gather_location, "location": gather_location, "prompt": positive, "kind": "gather exploration"})
-                return out
-            async with a1111_lock:
-                async with httpx.AsyncClient(timeout=600.0) as c:
-                    r = await c.post(f"{A1111_URL}/sdapi/v1/txt2img", json=payload)
-                    r.raise_for_status()
-                    images = r.json().get("images", [])
-            if not images:
-                raise RuntimeError("A1111 returned no images")
-            from src.mission_builder.vtt_renderer import save_vtt_battlemap
-            save_vtt_battlemap(out, images[0], context={"title": gather_location, "location": gather_location, "prompt": positive, "kind": "gather exploration"})
-            logger.info(f"[GATHER] Map saved: {out.name}")
-            return out
-        except Exception as e:
-            logger.warning(f"[GATHER] Map attempt {map_attempt}/{max_map_attempts} failed: {e}")
-            if map_attempt < max_map_attempts:
-                wait = min(30 * map_attempt, 120)
-                logger.info(f"[GATHER] Retrying map in {wait}s…")
-                await asyncio.sleep(wait)
-
-    logger.error("[GATHER] Map generation failed after 10 attempts — using deterministic fallback")
-    from src.mission_builder.vtt_renderer import save_vtt_battlemap
-    save_vtt_battlemap(out, None, context={"title": gather_location, "location": gather_location, "prompt": positive, "kind": "gather exploration"})
-    logger.info(f"[GATHER] Deterministic VTT map saved: {out.name}")
-    return out
-
-
-# ---------------------------------------------------------------------------
-# HTML renderer
-# ---------------------------------------------------------------------------
+    from src.battle_map_library import copy_library_map_for_mission
+    return copy_library_map_for_mission(
+        {"faction": faction},
+        out,
+        mission_type="gather",
+        location_name=gather_location,
+        description=item,
+    )
 
 def _e(s: Any) -> str:
     import html
@@ -813,7 +671,35 @@ def _quota_track(quota: int, stock: int) -> str:
     )
 
 
-def _skill_check_card(item_data: Dict, check_num: int, encounters_between: List[Dict]) -> str:
+# Distinct micro-spots so the gather phase is not N identical "Religion DC 15"
+# boxes. Location-agnostic but evocative; some carry a small mechanical wrinkle.
+# Local to the gather pipeline by design (project rule: pipelines stay independent).
+GATHER_SPOTS = [
+    "Tucked behind a cracked planter near the entrance - easy reach, no complication.",
+    "Wedged under a collapsed shelf; clear the debris first (Athletics DC 12 or lose the attempt).",
+    "In plain sight on a vendor's table - but the vendor is watching (Sleight of Hand, or simply buy it).",
+    "Down a damp side-passage where the light fails (disadvantage unless a light source is lit).",
+    "High on a ledge; a quick climb (Acrobatics DC 12) grants advantage on this gather.",
+    "Half-buried in a refuse pile - unpleasant but unguarded.",
+    "Inside a locked supply chest (Thieves' Tools DC 13, or the contact's key if earned).",
+    "Guarded by a territorial stray; calm it (Animal Handling DC 11) or work around it.",
+    "Settled in a stagnant cistern; fish it out without fouling it (Sleight of Hand DC 13).",
+    "Behind a chalk-marked false wall a previous crew left (Investigation DC 12 to confirm it is safe).",
+    "Among a street shrine's offerings - taking it risks local ire unless handled with care.",
+    "Fresh and exposed at the open center of the area: fast, but visible to everyone present.",
+]
+
+# Varied success/failure narration so per-attempt outcomes are not identical text.
+_GATHER_RESULTS = [
+    ("the sample comes away clean and whole (+1 gathered)", "it crumbles or spoils in your hands -- lost (-1 stock)"),
+    ("you secure it without drawing notice (+1 gathered)", "you fumble it; it is damaged or someone sees (-1 stock)"),
+    ("it is exactly what the contact described (+1 gathered)", "it turns out tainted or wrong -- discard it (-1 stock)"),
+    ("you bag it fast and move on (+1 gathered)", "you knock it loose into the muck -- gone (-1 stock)"),
+    ("a clean lift, no fuss (+1 gathered)", "it slips, breaks, or a passer-by clocks you (-1 stock)"),
+]
+
+
+def _skill_check_card(item_data: Dict, check_num: int, encounters_between: List[Dict], spot: str = "") -> str:
     enc_html = "".join(_encounter_card(e, i) for i, e in enumerate(encounters_between))
     enc_section = (
         f'<div style="margin:10px 0 0 0;">'
@@ -822,10 +708,27 @@ def _skill_check_card(item_data: Dict, check_num: int, encounters_between: List[
         f'</div>'
     ) if enc_html else ""
 
+    spot_html = (
+        f'<div style="font-size:12px;color:#6a5a3a;font-style:italic;margin:2px 0 6px;">Spot: {_e(spot)}</div>'
+        if spot else ""
+    )
+
+    # Contextual setup + result narration for this check (item-aware, varied).
+    _item = item_data.get("item", "the item")
+    _succ, _fail = _GATHER_RESULTS[(check_num - 1) % len(_GATHER_RESULTS)]
+    narration_html = (
+        f'<div style="font-size:12px;color:#555;margin:4px 0;border-left:3px solid #b8923a;padding-left:8px;">'
+        f'<strong style="color:#5a4020;">Setup:</strong> Work {_e(_item)} loose from this spot without ruining it. '
+        f'<strong style="color:#2a6a2a;">Success:</strong> {_succ}. '
+        f'<strong style="color:#9a2a2a;">Failure:</strong> {_fail}.'
+        f'</div>'
+    )
+
     return (
         f'<div style="border:1px solid #b8923a;border-radius:8px;padding:14px 18px;margin:12px 0;background:#fffdf5;">'
         f'<div style="font-weight:bold;font-size:15px;margin-bottom:8px;">Gather Attempt {check_num}</div>'
-        f'<div style="font-size:13px;margin:4px 0;">'
+        + spot_html
+        + f'<div style="font-size:13px;margin:4px 0;">'
         f'<strong>Primary:</strong> {_e(item_data["primary_skill"])} DC {item_data["dc"]} &nbsp;|&nbsp; '
         f'<strong>Alt:</strong> {_e(item_data["secondary_skill"])} DC {item_data["dc"] + 2}'
         f'</div>'
@@ -833,7 +736,8 @@ def _skill_check_card(item_data: Dict, check_num: int, encounters_between: List[
         f'<strong>Success:</strong> +1 item gathered &nbsp;|&nbsp; '
         f'<strong>Failure:</strong> -1 from available stock (item lost/damaged/uncollectable)'
         f'</div>'
-        f'<div style="margin:8px 0;">'
+        + narration_html
+        + f'<div style="margin:8px 0;">'
         f'<input type="checkbox" id="gc{check_num}s" style="accent-color:#2a6a2a;"> <label for="gc{check_num}s" style="color:#2a6a2a;">Success</label> &nbsp;&nbsp;'
         f'<input type="checkbox" id="gc{check_num}f" style="accent-color:#c82020;"> <label for="gc{check_num}f" style="color:#c82020;">Failure (stock -1)</label>'
         f'</div>'
@@ -878,10 +782,14 @@ def render_gather_module(
     check_cards = ""
     enc_pool = list(selected_encounters)
     random.shuffle(enc_pool)
+    # Distinct spot per attempt so the gather phase is not a wall of identical boxes.
+    spots = random.sample(GATHER_SPOTS, min(stock, len(GATHER_SPOTS)))
+    while len(spots) < stock:
+        spots.append(random.choice(GATHER_SPOTS))
     for i in range(1, stock + 1):
         # Give each 2nd check an encounter
         between = [enc_pool.pop(0)] if (i % 2 == 0 and enc_pool) else []
-        check_cards += _skill_check_card(item_data, i, between)
+        check_cards += _skill_check_card(item_data, i, between, spots[i - 1])
 
     # Encounter reference — all selected encounters
     all_enc_html = "".join(_encounter_card(e, i) for i, e in enumerate(selected_encounters))
@@ -995,6 +903,8 @@ def render_gather_module(
 </div>
 """
 
+    from src.treasure import loot_card as _loot_card
+    body += _loot_card(mission)
     return _page(title, body, faction)
 
 
@@ -1141,12 +1051,17 @@ async def build_gather_module(mission: dict, out_dir: Optional[Path] = None) -> 
         out_dir = OUTPUT_BASE / f"{_safe_filename(title)}_{ts}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"[GATHER] Building: {title!r} | faction={faction} | tier={tier}")
+    band    = difficulty_band(mission)
+
+    logger.info(
+        f"[GATHER] Building: {title!r} | faction={faction} | tier={tier} "
+        f"| difficulty={mission_difficulty(mission)} ({band})"
+    )
 
     strength       = _party_strength()
     gather_profile = _get_gather_profile(faction)
     contact        = _get_faction_contact(faction)
-    item_data      = await _generate_item_details(faction, gather_profile, tier)
+    item_data      = await _generate_item_details(faction, gather_profile, band)
     pressure       = max(0, strength["party_size"] - 4)
     level_pressure = max(0, strength["max_level"] - 5)
     item_data["quota"] = int(item_data.get("quota", 4)) + (pressure // 2)
@@ -1180,12 +1095,9 @@ async def build_gather_module(mission: dict, out_dir: Optional[Path] = None) -> 
     # A1111 map
     map_path = None
     if str(os.getenv("MODULE_GENERATE_MAPS", "false")).lower() in ("1", "true", "yes", "on"):
-        if await _check_a1111():
-            map_path = await _generate_gather_map(gather_location, item_data["item"], faction, out_dir)
-        else:
-            logger.warning("[GATHER] A1111 not available — skipping map")
+        map_path = await _generate_gather_map(gather_location, item_data["item"], faction, out_dir)
 
-    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd
+    from src.mission_builder.mimir_module import create_module as _mc, upload_map as _mu, render_mimir_section as _ms, push_documents as _mpd, enrich_mission_loot as _mel
     _mimir_id = await _mc(mission, mission_type="gather")
     if _mimir_id and map_path:
         await _mu(_mimir_id, map_path, "Gather Map")
@@ -1194,7 +1106,8 @@ async def build_gather_module(mission: dict, out_dir: Optional[Path] = None) -> 
         mission, contact, gather_profile, item_data,
         contact_scene, location_desc, selected, strength, map_path, out_dir,
     )
-    module_html += _ms([], [], _mimir_id or "")
+    _loot_rewards = await _mel(_mimir_id or "", mission)
+    module_html += _ms([], _loot_rewards, _mimir_id or "")
     (out_dir / "module.html").write_text(module_html, encoding="utf-8")
 
     session_html = render_gather_session(
@@ -1273,8 +1186,8 @@ async def build_gather_module(mission: dict, out_dir: Optional[Path] = None) -> 
 
     # DB slug
     try:
-        from src.db_api import raw_execute as _rx
-        _rx("UPDATE missions SET module_slug=%s WHERE title=%s", (out_dir.name, title))
+        from src.mission_builder.mission_db import write_module_slug_for_mission
+        write_module_slug_for_mission(mission, out_dir.name, log_prefix="GATHER")
     except Exception as _e:
         logger.warning(f"[GATHER] Could not write module_slug: {_e}")
 

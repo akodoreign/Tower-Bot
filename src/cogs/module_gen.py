@@ -102,19 +102,15 @@ def setup(client):
         mission = matches[0]
         claimer = mission.get("player_claimer", "Unknown Adventurer")
 
-        # Get CR from mission or estimate from tier
-        tier_cr = {
-            "local": 4, "patrol": 4, "escort": 5, "standard": 6,
-            "investigation": 6, "rift": 8, "dungeon": 8, "dungeon-delve": 8,
-            "major": 8, "inter-guild": 10, "high-stakes": 10,
-            "epic": 12, "divine": 12, "tower": 12,
-        }
-        cr = mission.get("cr", tier_cr.get(mission.get("tier", "standard"), 6))
+        # Get CR from mission using the canonical difficulty-aware helper
+        from src.mission_builder.cr_scaling import mission_cr
+        cr = mission.get("cr") or mission_cr(mission)
         mission_type = mission.get("mission_type", "standard")
+        diff = mission.get("difficulty", mission.get("tier", "?"))
 
         await interaction.followup.send(
             f"📖 **Story pipeline starting:** *{mission['title']}*\n"
-            f"Claimer: {claimer} | Tier: {mission.get('tier', '?').upper()} | CR: {cr}\n"
+            f"Claimer: {claimer} | Difficulty: {diff} | CR: {cr}\n"
             f"Type: {mission_type} | Published module pipeline\n"
             f"I'll post the module package to the module channel when done.",
             ephemeral=True,

@@ -45,7 +45,7 @@ async def build_docx(
         title = module_data.get("title", "mission")
         safe_title = "".join(c for c in title if c.isalnum() or c in " -_").strip()
         safe_title = safe_title.replace(" ", "_")[:50]
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         filename = f"{safe_title}_{timestamp}"
     
     filename = filename.rsplit(".", 1)[0]

@@ -27,6 +27,7 @@ from typing import List, Dict, Optional, Tuple
 from difflib import SequenceMatcher
 
 from src.log import logger
+from src.db_api import get_revealed_secrets
 
 DOCS_DIR    = Path(__file__).resolve().parent.parent / "campaign_docs"
 NPC_APP_DIR = DOCS_DIR / "npc_appearances"
@@ -39,7 +40,12 @@ def _load_all_npcs() -> List[Dict]:
     """Load all NPCs from MySQL npcs table (falls back to JSON files)."""
     try:
         from src.db_api import raw_query as _rq
-        rows = _rq("SELECT name, faction, role, status, location, data_json FROM npcs ORDER BY name") or []
+        # SELECT * so every real column is present. This used to name six
+        # columns while `secret`, `motivation`, `oracle_notes`, `rank`,
+        # `species` and `relationships` -- all real columns -- were taken from
+        # the data_json mirror instead, which is what kept the mirror load-
+        # bearing. Blob first, then EVERY non-null column overlaid on top.
+        rows = _rq("SELECT * FROM npcs ORDER BY name") or []
         if rows:
             npcs = []
             for row in rows:
@@ -49,9 +55,11 @@ def _load_all_npcs() -> List[Dict]:
                         dj = json.loads(dj)
                     except Exception:
                         dj = {}
-                npc = {**dj, "name": row["name"], "faction": row["faction"],
-                       "role": row["role"], "status": row["status"], "location": row["location"],
-                       "_source": "graveyard" if row["status"] == "dead" else "roster"}
+                npc = dict(dj) if isinstance(dj, dict) else {}
+                npc.update({k: v for k, v in row.items()
+                            if k not in ("data_json", "appearance_json") and v is not None})
+                npc["_db_id"] = row["id"]
+                npc["_source"] = "graveyard" if row.get("status") == "dead" else "roster"
                 npcs.append(npc)
             return npcs
     except Exception as e:
@@ -275,8 +283,10 @@ def get_npc_context_for_prompt(text: str, include_appearance: bool = True) -> st
             lines.append(f"  Motivation: {npc['motivation']}")
         
         # Secrets (if revealed or for DM context)
-        if npc.get("revealed_secrets"):
-            lines.append(f"  Known secrets: {'; '.join(npc['revealed_secrets'])}")
+        _nid = npc.get("_db_id") or npc.get("id")
+        _revealed = (get_revealed_secrets(int(_nid)) if _nid else npc.get("revealed_secrets")) or []
+        if _revealed:
+            lines.append(f"  Known secrets: {'; '.join(_revealed)}")
         
         # Appearance (if requested and available)
         if include_appearance and m.get("appearance"):
@@ -309,22 +319,39 @@ def get_npc_sd_prompt(text: str) -> str:
     prompt_parts = []
     
     for m in matches[:3]:  # Limit to 3 NPCs for prompt length
+        npc = m["data"]
+        species = npc.get("species", "")
+        species_prefix = ""
+        if species:
+            try:
+                from src.npc_appearance import (
+                    get_race_sd_traits,
+                    species_portrait_constraints,
+                    species_visual_guard,
+                )
+                positive, _negative = species_portrait_constraints(species)
+                bits = [species_visual_guard(species), positive, get_race_sd_traits(species)]
+                species_prefix = ", ".join(b for b in bits if b)
+            except Exception:
+                species_prefix = species
         if m.get("sd_prompt"):
-            prompt_parts.append(m["sd_prompt"].split(".")[0].strip())
+            base = m["sd_prompt"].split(".")[0].strip()
+            prompt_parts.append(", ".join(p for p in (species_prefix, base) if p))
         elif m.get("appearance"):
             app = m["appearance"]
             # sd_appearance is the key used by npc_appearance.py's _generate_npc_profile
             sd = app.get("sd_appearance") or app.get("sd_prompt") or app.get("physical", "")
             if sd:
-                prompt_parts.append(sd.split(".")[0].strip())
+                base = sd.split(".")[0].strip()
+                prompt_parts.append(", ".join(p for p in (species_prefix, base) if p))
             else:
-                npc = m["data"]
                 basic = npc.get("appearance", npc.get("species", "human"))
-                prompt_parts.append(basic.split(".")[0].strip())
+                base = basic.split(".")[0].strip()
+                prompt_parts.append(", ".join(p for p in (species_prefix, base) if p))
         else:
-            npc = m["data"]
             basic = npc.get("appearance", "") or npc.get("species", "human")
-            prompt_parts.append(basic.split(".")[0].strip())
+            base = basic.split(".")[0].strip()
+            prompt_parts.append(", ".join(p for p in (species_prefix, base) if p))
     
     return ", ".join(prompt_parts) if prompt_parts else ""
 

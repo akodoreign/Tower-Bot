@@ -6,8 +6,13 @@ Provides:
   build_statblock() — Returns push_monster()-compatible dict for any monster
   format_actions_for_ddb() — Format attack list into DDB textarea text
 
-SRD monsters get accurate ability scores, HP dice, and action text.
-Unknown/custom monsters get CR-formula stats derived from DMG p.274-279.
+Known monsters get accurate 2024 Monster Manual (XMM) ability scores, HP
+dice, and action text, extracted from the Mimir catalog on 2026-07-11 (some
+2024 renames noted inline: Goblin -> Goblin Warrior, Kobold -> Kobold Warrior,
+Bugbear -> Bugbear Warrior, Hobgoblin -> Hobgoblin Warrior, Minotaur ->
+Minotaur of Baphomet). Table keys stay the classic names because pipeline
+rosters look them up by those names.
+Unknown/custom monsters get CR-formula stats derived from DMG guidelines.
 """
 from __future__ import annotations
 
@@ -42,48 +47,60 @@ def _mod(score: int) -> int:
 
 _SRD: Dict[str, Dict[str, Any]] = {
     "Giant Rat": dict(
-        size="T", type="beast", ac=11, hp=7, die="4", dice=2,
-        str_=7, dex=15, con=11, int_=2, wis=10, cha=4,
-        speed="30 ft., swim 30 ft.", langs="",
-        actions="**Bite.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 4 (1d4+2) piercing damage.",
+        size="S", type="beast", ac=13, hp=7, die="6", dice=2,
+        str_=7, dex=16, con=11, int_=2, wis=10, cha=4,
+        speed="30 ft., climb 30 ft.", langs="",
+        actions=(
+            "**Bite.** *Melee Attack Roll:* +5, reach 5 feet. *Hit:* 5 (1d4 + 3) Piercing damage.\n\n"
+            "**Pack Tactics (Trait).** The rat has Advantage on an attack roll against a creature if at least one of the rat's allies is within 5 feet of the creature and the ally doesn't have the Incapacitated condition."
+        ),
     ),
     "Skeleton": dict(
-        size="M", type="undead", ac=13, hp=13, die="8", dice=2,
-        str_=10, dex=14, con=15, int_=6, wis=8, cha=5,
-        speed="30 ft.", langs="understands languages it knew in life but can't speak",
+        size="M", type="undead", ac=14, hp=13, die="8", dice=2,
+        str_=10, dex=16, con=15, int_=6, wis=8, cha=5,
+        speed="30 ft.", langs="understands Common plus one other language but can't speak",
         actions=(
-            "**Shortsword.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 5 (1d6+2) piercing damage.\n\n"
-            "**Shortbow.** *Ranged Weapon Attack:* +4 to hit, range 80/320 ft., one target. Hit: 5 (1d6+2) piercing damage."
+            "**Shortsword.** *Melee Attack Roll:* +5, reach 5 ft. *Hit:* 6 (1d6 + 3) Piercing damage.\n\n"
+            "**Shortbow.** *Ranged Attack Roll:* +5, range 80/320 ft. *Hit:* 6 (1d6 + 3) Piercing damage."
         ),
     ),
     "Zombie": dict(
-        size="M", type="undead", ac=8, hp=22, die="8", dice=3,
+        size="M", type="undead", ac=8, hp=15, die="8", dice=2,
         str_=13, dex=6, con=16, int_=3, wis=6, cha=5,
-        speed="20 ft.", langs="understands the languages it knew in life but can't speak",
-        actions="**Slam.** *Melee Weapon Attack:* +3 to hit, reach 5 ft., one target. Hit: 4 (1d6+1) bludgeoning damage.",
-    ),
-    "Goblin": dict(
-        size="S", type="humanoid", ac=15, hp=7, die="6", dice=2,
-        str_=8, dex=14, con=10, int_=10, wis=8, cha=8,
-        speed="30 ft.", langs="Common, Goblin",
+        speed="20 ft.", langs="understands Common plus one other language but can't speak",
         actions=(
-            "**Scimitar.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 5 (1d6+2) slashing damage.\n\n"
-            "**Shortbow.** *Ranged Weapon Attack:* +4 to hit, range 80/320 ft., one target. Hit: 5 (1d6+2) piercing damage."
+            "**Slam.** *Melee Attack Roll:* +3, reach 5 ft. *Hit:* 5 (1d8 + 1) Bludgeoning damage.\n\n"
+            "**Undead Fortitude (Trait).** If damage reduces the zombie to 0 Hit Points, it makes a Constitution saving throw (DC 5 plus the damage taken) unless the damage is Radiant or from a Critical Hit. On a successful save, the zombie drops to 1 Hit Point instead."
         ),
     ),
-    "Kobold": dict(
-        size="S", type="humanoid", ac=12, hp=5, die="6", dice=2,
+    "Goblin": dict(  # 2024 MM: Goblin Warrior
+        size="S", type="fey", ac=15, hp=10, die="6", dice=3,
+        str_=8, dex=15, con=10, int_=10, wis=8, cha=8,
+        speed="30 ft.", langs="Common, Goblin",
+        actions=(
+            "**Scimitar.** *Melee Attack Roll:* +4, reach 5 ft. *Hit:* 5 (1d6 + 2) Slashing damage, plus 2 (1d4) Slashing damage if the attack roll had Advantage.\n\n"
+            "**Shortbow.** *Ranged Attack Roll:* +4, range 80/320 ft. *Hit:* 5 (1d6 + 2) Piercing damage, plus 2 (1d4) Piercing damage if the attack roll had Advantage."
+        ),
+    ),
+    "Kobold": dict(  # 2024 MM: Kobold Warrior
+        size="S", type="dragon", ac=14, hp=7, die="6", dice=3,
         str_=7, dex=15, con=9, int_=8, wis=7, cha=8,
         speed="30 ft.", langs="Common, Draconic",
-        actions="**Dagger.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 4 (1d4+2) piercing damage.",
+        actions=(
+            "**Dagger.** *Melee or Ranged Attack Roll:* +4, reach 5 ft. or range 20/60 ft. *Hit:* 4 (1d4 + 2) Piercing damage.\n\n"
+            "**Pack Tactics (Trait).** The kobold has Advantage on an attack roll against a creature if at least one of the kobold's allies is within 5 feet of the creature and the ally doesn't have the Incapacitated condition.\n\n"
+            "**Sunlight Sensitivity (Trait).** While in sunlight, the kobold has Disadvantage on ability checks and attack rolls."
+        ),
     ),
     "Giant Spider": dict(
         size="L", type="beast", ac=14, hp=26, die="10", dice=4,
         str_=14, dex=16, con=12, int_=2, wis=11, cha=4,
         speed="30 ft., climb 30 ft.", langs="",
         actions=(
-            "**Bite.** *Melee Weapon Attack:* +5 to hit, reach 5 ft., one creature. Hit: 7 (1d8+3) piercing damage plus 9 (2d8) poison damage (DC 11 Con save halves poison).\n\n"
-            "**Web (Recharge 5-6).** *Ranged Weapon Attack:* +5 to hit, range 30/60 ft., one creature. The target is restrained (DC 12 Str check to escape)."
+            "**Bite.** *Melee Attack Roll:* +5, reach 5 ft. *Hit:* 7 (1d8 + 3) Piercing damage plus 7 (2d6) Poison damage.\n\n"
+            "**Web (Recharge 5-6).** *Dexterity Saving Throw:* DC 13, one creature the spider can see within 60 feet. *Failure:* The target has the Restrained condition until the web is destroyed (AC 10; HP 5; Vulnerability to Fire damage; Immunity to Poison and Psychic damage).\n\n"
+            "**Spider Climb (Trait).** The spider can climb difficult surfaces, including along ceilings, without needing to make an ability check.\n\n"
+            "**Web Walker (Trait).** The spider ignores movement restrictions caused by webs, and it knows the location of any other creature in contact with the same web."
         ),
     ),
     "Ghoul": dict(
@@ -91,224 +108,269 @@ _SRD: Dict[str, Dict[str, Any]] = {
         str_=13, dex=15, con=10, int_=7, wis=10, cha=6,
         speed="30 ft.", langs="Common",
         actions=(
-            "**Bite.** *Melee Weapon Attack:* +2 to hit, reach 5 ft., one creature. Hit: 9 (2d6+2) piercing damage.\n\n"
-            "**Claws.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 7 (2d4+2) slashing damage. If the target is a creature other than an elf or undead, it must DC 10 Con save or be paralyzed for 1 minute."
+            "**Multiattack.** The ghoul makes two Bite attacks.\n\n"
+            "**Bite.** *Melee Attack Roll:* +4, reach 5 ft. *Hit:* 5 (1d6 + 2) Piercing damage plus 3 (1d6) Necrotic damage.\n\n"
+            "**Claw.** *Melee Attack Roll:* +4, reach 5 ft. *Hit:* 4 (1d4 + 2) Slashing damage. If the target is a creature that isn't an Undead or elf, it is subjected to the following effect. *Constitution Saving Throw:* DC 10. *Failure:* The target has the Paralyzed condition until the end of its next turn."
         ),
     ),
     "Specter": dict(
         size="M", type="undead", ac=12, hp=22, die="8", dice=5,
         str_=1, dex=14, con=11, int_=10, wis=10, cha=11,
-        speed="0 ft., fly 50 ft. (hover)", langs="understands all languages it knew in life but can't speak",
-        actions="**Life Drain.** *Melee Spell Attack:* +4 to hit, reach 5 ft., one creature. Hit: 10 (3d6) necrotic damage. The target must DC 10 Con save or its HP maximum is reduced by that amount until a long rest.",
+        speed="30 ft., fly 50 ft. (hover)", langs="understands Common plus one other language but can't speak",
+        actions=(
+            "**Life Drain.** *Melee Attack Roll:* +4, reach 5 ft. *Hit:* 7 (2d6) Necrotic damage. If the target is a creature, its Hit Point maximum decreases by an amount equal to the damage taken.\n\n"
+            "**Incorporeal Movement (Trait).** The specter can move through other creatures and objects as if they were Difficult Terrain. It takes 5 (1d10) Force damage if it ends its turn inside an object.\n\n"
+            "**Sunlight Sensitivity (Trait).** While in sunlight, the specter has Disadvantage on ability checks and attack rolls."
+        ),
     ),
-    "Bugbear": dict(
-        size="M", type="humanoid", ac=16, hp=27, die="8", dice=5,
+    "Bugbear": dict(  # 2024 MM: Bugbear Warrior
+        size="M", type="fey", ac=14, hp=33, die="8", dice=6,
         str_=15, dex=14, con=13, int_=8, wis=11, cha=9,
         speed="30 ft.", langs="Common, Goblin",
-        actions="**Morningstar.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 11 (2d8+2) piercing damage.",
+        actions=(
+            "**Grab.** *Melee Attack Roll:* +4, reach 10 ft. *Hit:* 9 (2d6 + 2) Bludgeoning damage. If the target is a Medium or smaller creature, it has the Grappled condition (escape DC 12).\n\n"
+            "**Light Hammer.** *Melee or Ranged Attack Roll:* +4 (with Advantage if the target is Grappled by the bugbear), reach 10 ft. or range 20/60 ft. *Hit:* 9 (3d4 + 2) Bludgeoning damage.\n\n"
+            "**Abduct (Trait).** The bugbear needn't spend extra movement to move a creature it is grappling."
+        ),
     ),
-    "Hobgoblin": dict(
-        size="M", type="humanoid", ac=18, hp=11, die="8", dice=2,
+    "Hobgoblin": dict(  # 2024 MM: Hobgoblin Warrior
+        size="M", type="fey", ac=18, hp=11, die="8", dice=2,
         str_=13, dex=12, con=12, int_=10, wis=10, cha=9,
         speed="30 ft.", langs="Common, Goblin",
         actions=(
-            "**Longsword.** *Melee Weapon Attack:* +3 to hit, reach 5 ft., one target. Hit: 5 (1d8+1) slashing damage.\n\n"
-            "**Longbow.** *Ranged Weapon Attack:* +3 to hit, range 150/600 ft., one target. Hit: 5 (1d8+1) piercing damage."
+            "**Longsword.** *Melee Attack Roll:* +3, reach 5 ft. *Hit:* 12 (2d10 + 1) Slashing damage.\n\n"
+            "**Longbow.** *Ranged Attack Roll:* +3, range 150/600 ft. *Hit:* 5 (1d8 + 1) Piercing damage plus 7 (3d4) Poison damage.\n\n"
+            "**Pack Tactics (Trait).** The hobgoblin has Advantage on an attack roll against a creature if at least one of the hobgoblin's allies is within 5 feet of the creature and the ally doesn't have the Incapacitated condition."
         ),
     ),
     "Gray Ooze": dict(
-        size="M", type="ooze", ac=8, hp=22, die="8", dice=3,
+        size="M", type="ooze", ac=9, hp=22, die="8", dice=3,
         str_=12, dex=6, con=16, int_=1, wis=6, cha=2,
         speed="10 ft., climb 10 ft.", langs="",
-        actions="**Pseudopod.** *Melee Weapon Attack:* +3 to hit, reach 5 ft., one target. Hit: 4 (1d6+1) bludgeoning damage plus 7 (2d6) acid damage.",
+        actions=(
+            "**Pseudopod.** *Melee Attack Roll:* +3, reach 5 ft. *Hit:* 10 (2d8 + 1) Acid damage. Nonmagical armor worn by the target takes a -1 penalty to the AC it offers. The armor is destroyed if the penalty reduces its AC to 10. The penalty can be removed by casting the Mending spell on the armor.\n\n"
+            "**Amorphous (Trait).** The ooze can move through a space as narrow as 1 inch without expending extra movement to do so.\n\n"
+            "**Corrosive Form (Trait).** Nonmagical ammunition is destroyed immediately after hitting the ooze and dealing any damage. Any nonmagical weapon takes a cumulative -1 penalty to attack rolls immediately after dealing damage to the ooze and coming into contact with it. The weapon is destroyed if the penalty reaches -5. The penalty can be removed by casting the Mending spell on the weapon. The ooze can eat through 2-inch-thick, nonmagical metal or wood in 1 round."
+        ),
     ),
     "Ogre": dict(
-        size="L", type="giant", ac=11, hp=59, die="10", dice=7,
+        size="L", type="giant", ac=11, hp=68, die="10", dice=8,
         str_=19, dex=8, con=16, int_=5, wis=7, cha=7,
         speed="40 ft.", langs="Common, Giant",
-        actions="**Greatclub.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one target. Hit: 13 (2d8+4) bludgeoning damage.",
+        actions=(
+            "**Greatclub.** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 13 (2d8 + 4) Bludgeoning damage.\n\n"
+            "**Javelin.** *Melee or Ranged Attack Roll:* +6, reach 5 ft. or range 30/120 ft. *Hit:* 11 (2d6 + 4) Piercing damage."
+        ),
     ),
     "Ghast": dict(
         size="M", type="undead", ac=13, hp=36, die="8", dice=8,
         str_=16, dex=17, con=10, int_=11, wis=10, cha=8,
         speed="30 ft.", langs="Common",
         actions=(
-            "**Multiattack.** The ghast makes one Bite attack and one Claws attack.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +3 to hit, reach 5 ft., one creature. Hit: 12 (2d8+3) piercing damage.\n\n"
-            "**Claws.** *Melee Weapon Attack:* +5 to hit, reach 5 ft., one target. Hit: 10 (2d6+3) slashing damage. Non-undead: DC 10 Con save or paralyzed 1 minute."
+            "**Bite.** *Melee Attack Roll:* +5, reach 5 ft. *Hit:* 7 (1d8 + 3) Piercing damage plus 9 (2d8) Necrotic damage.\n\n"
+            "**Claw.** *Melee Attack Roll:* +5, reach 5 ft. *Hit:* 10 (2d6 + 3) Slashing damage. If the target is a non-Undead creature, it is subjected to the following effect. *Constitution Saving Throw:* DC 10. *Failure:* The target has the Paralyzed condition until the end of its next turn.\n\n"
+            "**Stench (Trait).** *Constitution Saving Throw:* DC 10, any creature that starts its turn in a 5-foot Emanation originating from the ghast. *Failure:* The target has the Poisoned condition until the start of its next turn. *Success:* The target is immune to this ghast's Stench for 24 hours."
         ),
     ),
     "Mimic": dict(
         size="M", type="monstrosity", ac=12, hp=58, die="8", dice=9,
         str_=17, dex=12, con=15, int_=5, wis=13, cha=8,
-        speed="15 ft.", langs="",
+        speed="20 ft.", langs="",
         actions=(
-            "**Pseudopod.** *Melee Weapon Attack:* +5 to hit, reach 5 ft., one target. Hit: 7 (1d8+3) bludgeoning damage. If the mimic is in object form, the target is also grappled (DC 13 Str escape).\n\n"
-            "**Bite.** *Melee Weapon Attack:* +5 to hit, reach 5 ft., one grappled creature. Hit: 7 (1d8+3) piercing damage plus 9 (2d8) acid damage."
+            "**Bite.** *Melee Attack Roll:* +5 (with Advantage if the target is Grappled by the mimic), reach 5 ft. *Hit:* 7 (1d8 + 3) Piercing damage-or 12 (2d8 + 3) Piercing damage if the target is Grappled by the mimic-plus 4 (1d8) Acid damage.\n\n"
+            "**Pseudopod.** *Melee Attack Roll:* +5, reach 5 ft. *Hit:* 7 (1d8 + 3) Bludgeoning damage plus 4 (1d8) Acid damage. If the target is a Large or smaller creature, it has the Grappled condition (escape DC 13). Ability checks made to escape this grapple have Disadvantage.\n\n"
+            "**Adhesive (Object Form Only) (Trait).** The mimic adheres to anything that touches it. A Huge or smaller creature adhered to the mimic has the Grappled condition (escape DC 13). Ability checks made to escape this grapple have Disadvantage."
         ),
     ),
     "Owlbear": dict(
         size="L", type="monstrosity", ac=13, hp=59, die="10", dice=7,
         str_=20, dex=12, con=17, int_=3, wis=12, cha=7,
-        speed="40 ft.", langs="",
+        speed="40 ft., climb 40 ft.", langs="",
         actions=(
-            "**Multiattack.** The owlbear makes two attacks: one with its beak and one with its claws.\n\n"
-            "**Beak.** *Melee Weapon Attack:* +7 to hit, reach 5 ft., one creature. Hit: 10 (1d10+5) piercing damage.\n\n"
-            "**Claws.** *Melee Weapon Attack:* +7 to hit, reach 5 ft., one target. Hit: 14 (2d8+5) slashing damage."
+            "**Multiattack.** The owlbear makes two Rend attacks.\n\n"
+            "**Rend.** *Melee Attack Roll:* +7, reach 5 ft. *Hit:* 14 (2d8 + 5) Slashing damage."
         ),
     ),
-    "Minotaur": dict(
-        size="L", type="monstrosity", ac=14, hp=76, die="10", dice=9,
+    "Minotaur": dict(  # 2024 MM: Minotaur of Baphomet
+        size="L", type="monstrosity", ac=14, hp=85, die="10", dice=10,
         str_=18, dex=11, con=16, int_=6, wis=16, cha=9,
         speed="40 ft.", langs="Abyssal",
         actions=(
-            "**Multiattack.** The minotaur makes two attacks: one with its greataxe and one with its gore.\n\n"
-            "**Greataxe.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one target. Hit: 17 (2d12+4) slashing damage.\n\n"
-            "**Gore.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one target. Hit: 13 (2d8+4) piercing damage."
+            "**Abyssal Glaive.** *Melee Attack Roll:* +6, reach 10 ft. *Hit:* 10 (1d12 + 4) Slashing damage plus 10 (3d6) Necrotic damage.\n\n"
+            "**Gore (Recharge 5-6).** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 18 (4d6 + 4) Piercing damage. If the target is a Large or smaller creature and the minotaur moved 10+ feet straight toward it immediately before the hit, the target takes an extra 10 (3d6) Piercing damage and has the Prone condition."
         ),
     ),
     "Wight": dict(
-        size="M", type="undead", ac=14, hp=45, die="8", dice=6,
+        size="M", type="undead", ac=14, hp=82, die="8", dice=11,
         str_=15, dex=14, con=16, int_=10, wis=13, cha=15,
-        speed="30 ft.", langs="the languages it knew in life",
+        speed="30 ft.", langs="Common plus one other language",
         actions=(
-            "**Multiattack.** The wight makes two longsword attacks or two longbow attacks. It can replace one attack with Life Drain.\n\n"
-            "**Life Drain.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one creature. Hit: 5 (1d6+2) necrotic damage. DC 13 Con save or HP maximum reduced by the damage.\n\n"
-            "**Longsword.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one target. Hit: 6 (1d8+2) slashing damage."
+            "**Multiattack.** The wight makes two attacks, using Necrotic Sword or Necrotic Bow in any combination. It can replace one attack with a use of Life Drain.\n\n"
+            "**Necrotic Sword.** *Melee Attack Roll:* +4, reach 5 ft. *Hit:* 6 (1d8 + 2) Slashing damage plus 4 (1d8) Necrotic damage.\n\n"
+            "**Necrotic Bow.** *Ranged Attack Roll:* +4, range 150/600 ft. *Hit:* 6 (1d8 + 2) Piercing damage plus 4 (1d8) Necrotic damage.\n\n"
+            "**Life Drain.** *Constitution Saving Throw:* DC 13, one creature within 5 feet. *Failure:* 6 (1d8 + 2) Necrotic damage, and the target's Hit Point maximum decreases by an amount equal to the damage taken. A Humanoid slain by this attack rises 24 hours later as a Zombie under the wight's control, unless the Humanoid is restored to life or its body is destroyed. The wight can have no more than twelve zombies under its control at a time.\n\n"
+            "**Sunlight Sensitivity (Trait).** While in sunlight, the wight has Disadvantage on ability checks and attack rolls."
         ),
     ),
     "Phase Spider": dict(
-        size="L", type="monstrosity", ac=13, hp=32, die="10", dice=5,
-        str_=15, dex=15, con=12, int_=6, wis=10, cha=6,
+        size="L", type="monstrosity", ac=14, hp=45, die="10", dice=7,
+        str_=15, dex=16, con=12, int_=6, wis=10, cha=6,
         speed="30 ft., climb 30 ft.", langs="",
-        actions="**Bite.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one creature. Hit: 7 (1d10+2) piercing damage plus 18 (4d8) poison damage (DC 11 Con save halves).",
+        actions=(
+            "**Multiattack.** The spider makes two Bite attacks.\n\n"
+            "**Bite.** *Melee Attack Roll:* +5, reach 5 ft. *Hit:* 8 (1d10 + 3) Piercing damage plus 9 (2d8) Poison damage. If this damage reduces the target to 0 Hit Points, the target becomes Stable, and it has the Poisoned condition for 1 hour. While Poisoned, the target also has the Paralyzed condition.\n\n"
+            "**Ethereal Sight (Trait).** The spider can see 60 feet into the Ethereal Plane while on the Material Plane and vice versa.\n\n"
+            "**Spider Climb (Trait).** The spider can climb difficult surfaces, including along ceilings, without needing to make an ability check.\n\n"
+            "**Web Walker (Trait).** The spider ignores movement restrictions caused by webs, and the spider knows the location of any other creature in contact with the same web."
+        ),
     ),
     "Wraith": dict(
-        size="M", type="undead", ac=13, hp=67, die="8", dice=9,
+        size="S", type="undead", ac=13, hp=67, die="8", dice=9,
         str_=6, dex=16, con=16, int_=12, wis=14, cha=15,
-        speed="0 ft., fly 60 ft. (hover)", langs="the languages it knew in life",
+        speed="5 ft., fly 60 ft. (hover)", langs="Common plus two other languages",
         actions=(
-            "**Life Drain.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one creature. Hit: 21 (4d8+3) necrotic damage. DC 14 Con save or HP maximum reduced.\n\n"
-            "**Create Specter.** The wraith creates a specter from a humanoid it has killed (max 7 specters at a time)."
+            "**Life Drain.** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 21 (4d8 + 3) Necrotic damage. If the target is a creature, its Hit Point maximum decreases by an amount equal to the damage taken.\n\n"
+            "**Create Specter.** The wraith targets a Humanoid corpse within 10 feet of itself that has been dead for no longer than 1 minute. The target's spirit rises as a Specter in the space of its corpse or in the nearest unoccupied space. The specter is under the wraith's control. The wraith can have no more than seven specters under its control at a time.\n\n"
+            "**Incorporeal Movement (Trait).** The wraith can move through other creatures and objects as if they were Difficult Terrain. It takes 5 (1d10) Force damage if it ends its turn inside an object.\n\n"
+            "**Sunlight Sensitivity (Trait).** While in sunlight, the wraith has Disadvantage on ability checks and attack rolls."
         ),
     ),
     "Troll": dict(
-        size="L", type="giant", ac=15, hp=84, die="10", dice=8,
+        size="L", type="giant", ac=15, hp=94, die="10", dice=9,
         str_=18, dex=13, con=20, int_=7, wis=9, cha=7,
         speed="30 ft.", langs="Giant",
         actions=(
-            "**Multiattack.** The troll makes three attacks: one bite and two claws.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +7 to hit, reach 5 ft., one target. Hit: 7 (1d6+4) piercing damage.\n\n"
-            "**Claw.** *Melee Weapon Attack:* +7 to hit, reach 5 ft., one target. Hit: 11 (2d6+4) slashing damage.\n\n"
-            "**Regeneration.** The troll regains 10 HP at the start of its turn unless it took acid or fire damage since last turn."
+            "**Multiattack.** The troll makes three Rend attacks.\n\n"
+            "**Rend.** *Melee Attack Roll:* +7, reach 10 ft. *Hit:* 11 (2d6 + 4) Slashing damage.\n\n"
+            "**Loathsome Limbs (4/Day) (Trait).** If the troll ends any turn Bloodied and took 15+ Slashing damage during that turn, one of the troll's limbs is severed, falls into the troll's space, and becomes a Troll Limb. The limb acts immediately after the troll's turn. The troll has 1 Exhaustion level for each missing limb, and it grows replacement limbs the next time it regains Hit Points.\n\n"
+            "**Regeneration (Trait).** The troll regains 15 Hit Points at the start of each of its turns. If the troll takes Acid or Fire damage, this trait doesn't function on the troll's next turn. The troll dies only if it starts its turn with 0 Hit Points and doesn't regenerate."
         ),
     ),
     "Shambling Mound": dict(
-        size="L", type="plant", ac=15, hp=136, die="10", dice=16,
+        size="L", type="plant", ac=15, hp=110, die="10", dice=13,
         str_=18, dex=8, con=16, int_=5, wis=10, cha=5,
-        speed="20 ft., swim 20 ft.", langs="",
+        speed="30 ft., swim 20 ft.", langs="",
         actions=(
-            "**Multiattack.** The shambling mound makes two slam attacks. If both hit a Medium or smaller target, the target is grappled (DC 14 Str escape) and the mound can engulf it.\n\n"
-            "**Slam.** *Melee Weapon Attack:* +7 to hit, reach 5 ft., one target. Hit: 13 (2d8+4) bludgeoning damage."
+            "**Multiattack.** The shambling mound makes three Charged Tendril attacks. It can replace one attack with a use of Engulf.\n\n"
+            "**Charged Tendril.** *Melee Attack Roll:* +7, reach 10 ft. *Hit:* 7 (1d6 + 4) Bludgeoning damage plus 5 (2d4) Lightning damage. If the target is a Medium or smaller creature, the shambling mound pulls the target 5 feet straight toward itself.\n\n"
+            "**Engulf.** *Strength Saving Throw:* DC 15, one Medium or smaller creature within 5 feet. *Failure:* The target is pulled into the shambling mound's space and has the Grappled condition (escape DC 14). Until the grapple ends, the target has the Blinded and Restrained conditions, and it takes 10 (3d6) Lightning damage at the start of each of its turns. When the shambling mound moves, the Grappled target moves with it, costing it no extra movement. The shambling mound can have only one creature Grappled by this action at a time.\n\n"
+            "**Lightning Absorption (Trait).** Whenever the shambling mound is subjected to Lightning damage, it regains a number of Hit Points equal to the Lightning damage dealt."
         ),
     ),
     "Flesh Golem": dict(
-        size="M", type="construct", ac=9, hp=93, die="8", dice=11,
+        size="M", type="construct", ac=9, hp=127, die="8", dice=15,
         str_=19, dex=9, con=18, int_=6, wis=10, cha=5,
-        speed="30 ft.", langs="understands the languages of its creator but can't speak",
+        speed="30 ft.", langs="understands Common plus one other language but can't speak",
         actions=(
-            "**Multiattack.** The golem makes two slam attacks.\n\n"
-            "**Slam.** *Melee Weapon Attack:* +7 to hit, reach 5 ft., one target. Hit: 13 (2d8+4) bludgeoning damage."
+            "**Multiattack.** The golem makes two Slam attacks.\n\n"
+            "**Slam.** *Melee Attack Roll:* +7, reach 5 ft. *Hit:* 13 (2d8 + 4) Bludgeoning damage plus 4 (1d8) Lightning damage.\n\n"
+            "**Aversion to Fire (Trait).** If the golem takes Fire damage, it has Disadvantage on attack rolls and ability checks until the end of its next turn.\n\n"
+            "**Berserk (Trait).** Whenever the golem starts its turn Bloodied, roll 1d6. On a 6, the golem goes berserk. On each of its turns while berserk, the golem attacks the nearest creature it can see. If no creature is near enough to move to and attack, the golem attacks an object. Once the golem goes berserk, it remains so until it is destroyed or it is no longer Bloodied. The golem's creator, if within 60 feet of the berserk golem, can try to calm it by taking an action to make a DC 15 Charisma (Persuasion) check; the golem must be able to hear its creator. If this check succeeds, the golem ceases being berserk until the start of its next turn, at which point it resumes rolling for the Berserk trait again if it is still Bloodied.\n\n"
+            "**Immutable Form (Trait).** The golem can't shape-shift.\n\n"
+            "**Lightning Absorption (Trait).** Whenever the golem is subjected to Lightning damage, it regains a number of Hit Points equal to the Lightning damage dealt."
         ),
     ),
     "Salamander": dict(
         size="L", type="elemental", ac=15, hp=90, die="10", dice=12,
         str_=18, dex=14, con=15, int_=11, wis=10, cha=12,
-        speed="30 ft.", langs="Ignan",
+        speed="30 ft., climb 30 ft.", langs="Primordial (Ignan)",
         actions=(
-            "**Multiattack.** The salamander makes two attacks: one with its spear and one with its tail.\n\n"
-            "**Spear.** *Melee or Ranged Weapon Attack:* +7 to hit, reach 5 ft. or range 20/60 ft., one target. Hit: 11 (2d6+4) piercing damage plus 3 (1d6) fire damage.\n\n"
-            "**Tail.** *Melee Weapon Attack:* +7 to hit, reach 10 ft., one target. Hit: 11 (2d6+4) bludgeoning damage and the target is grappled (DC 14 Str escape)."
+            "**Multiattack.** The salamander makes two Flame Spear attacks. It can replace one attack with a use of Constrict.\n\n"
+            "**Flame Spear.** *Melee or Ranged Attack Roll:* +7, reach 5 ft. or range 20/60 ft. *Hit:* 13 (2d8 + 4) Piercing damage plus 7 (2d6) Fire damage. *Hit or Miss:* The spear magically returns to the salamander's hand immediately after a ranged attack.\n\n"
+            "**Constrict.** *Strength Saving Throw:* DC 15, one Large or smaller creature the salamander can see within 10 feet. *Failure:* 11 (2d6 + 4) Bludgeoning damage plus 7 (2d6) Fire damage. The target has the Grappled condition (escape DC 14), and it has the Restrained condition until the grapple ends.\n\n"
+            "**Fire Aura (Trait).** At the end of each of the salamander's turns, each creature of the salamander's choice in a 5-foot Emanation originating from the salamander takes 7 (2d6) Fire damage."
         ),
     ),
     "Otyugh": dict(
-        size="L", type="aberration", ac=14, hp=114, die="10", dice=12,
+        size="L", type="aberration", ac=14, hp=104, die="10", dice=11,
         str_=16, dex=11, con=19, int_=6, wis=13, cha=6,
-        speed="30 ft.", langs="Otyugh",
+        speed="30 ft.", langs="Otyugh; telepathy 120 ft. (doesn't allow the receiving creature to respond telepathically)",
         actions=(
-            "**Multiattack.** The otyugh makes three attacks: one with its bite and two with its tentacles.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one target. Hit: 12 (2d8+3) piercing damage. DC 15 Con save or diseased.\n\n"
-            "**Tentacle.** *Melee Weapon Attack:* +6 to hit, reach 10 ft., one target. Hit: 10 (2d6+3) bludgeoning damage plus 4 (1d8) piercing damage. Grappled (DC 13 Str escape)."
+            "**Multiattack.** The otyugh makes one Bite attack and two Tentacle attacks.\n\n"
+            "**Bite.** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 12 (2d8 + 3) Piercing damage, and the target has the Poisoned condition. Whenever the Poisoned target finishes a Long Rest, it is subjected to the following effect. *Constitution Saving Throw:* DC 15. *Failure:* The target's Hit Point maximum decreases by 5 (1d10) and doesn't return to normal until the Poisoned condition ends on the target. *Success:* The Poisoned condition ends.\n\n"
+            "**Tentacle.** *Melee Attack Roll:* +6, reach 10 ft. *Hit:* 12 (2d8 + 3) Piercing damage. If the target is a Medium or smaller creature, it has the Grappled condition (escape DC 13) from one of two tentacles.\n\n"
+            "**Tentacle Slam.** *Constitution Saving Throw:* DC 14, each creature Grappled by the otyugh. *Failure:* 16 (3d8 + 3) Bludgeoning damage, and the target has the Stunned condition until the start of the otyugh's next turn. *Success:* Half damage only."
         ),
     ),
     "Young White Dragon": dict(
-        size="L", type="dragon", ac=17, hp=133, die="10", dice=14,
+        size="L", type="dragon", ac=17, hp=123, die="10", dice=13,
         str_=18, dex=10, con=18, int_=6, wis=11, cha=12,
         speed="40 ft., burrow 20 ft., fly 80 ft., swim 40 ft.", langs="Common, Draconic",
         actions=(
-            "**Multiattack.** The dragon makes three attacks: one bite and two claws.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +6 to hit, reach 10 ft., one target. Hit: 15 (2d10+4) piercing damage plus 4 (1d8) cold damage.\n\n"
-            "**Claw.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one target. Hit: 11 (2d6+4) slashing damage.\n\n"
-            "**Cold Breath (Recharge 5-6).** 30-foot cone. DC 14 Con save, 45 (10d8) cold damage on fail, half on success."
+            "**Multiattack.** The dragon makes three Rend attacks.\n\n"
+            "**Rend.** *Melee Attack Roll:* +7, reach 10 ft. *Hit:* 9 (2d4 + 4) Slashing damage plus 2 (1d4) Cold damage.\n\n"
+            "**Cold Breath (Recharge 5-6).** *Constitution Saving Throw:* DC 15, each creature in a 30-foot Cone. *Failure:* 40 (9d8) Cold damage. *Success:* Half damage.\n\n"
+            "**Ice Walk (Trait).** The dragon can move across and climb icy surfaces without needing to make an ability check. Additionally, Difficult Terrain composed of ice or snow doesn't cost it extra movement."
         ),
     ),
     "Medusa": dict(
         size="M", type="monstrosity", ac=15, hp=127, die="8", dice=17,
-        str_=10, dex=15, con=16, int_=12, wis=13, cha=15,
-        speed="30 ft.", langs="Common",
+        str_=10, dex=17, con=16, int_=12, wis=13, cha=15,
+        speed="30 ft.", langs="Common plus one other language",
         actions=(
-            "**Multiattack.** The medusa makes either three melee attacks — one with its snake hair and two with its shortsword — or two ranged attacks with its longbow.\n\n"
-            "**Snake Hair.** *Melee Weapon Attack:* +4 to hit, reach 5 ft., one creature. Hit: 4 (1d4+2) piercing damage plus 14 (4d6) poison damage.\n\n"
-            "**Petrifying Gaze.** If a creature starts its turn within 30 ft. and can see the medusa's eyes, DC 14 Con save or petrified."
+            "**Multiattack.** The medusa makes two Claw attacks and one Snake Hair attack, or it makes three Poison Ray attacks.\n\n"
+            "**Claw.** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 10 (2d6 + 3) Slashing damage.\n\n"
+            "**Snake Hair.** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 5 (1d4 + 3) Piercing damage plus 14 (4d6) Poison damage.\n\n"
+            "**Poison Ray.** *Ranged Attack Roll:* +5, range 150 ft. *Hit:* 11 (2d8 + 2) Poison damage."
         ),
     ),
     "Cloaker": dict(
-        size="L", type="aberration", ac=14, hp=78, die="10", dice=12,
-        str_=17, dex=15, con=12, int_=13, wis=12, cha=14,
+        size="L", type="aberration", ac=14, hp=91, die="10", dice=14,
+        str_=17, dex=15, con=12, int_=13, wis=14, cha=7,
         speed="10 ft., fly 40 ft.", langs="Deep Speech, Undercommon",
         actions=(
-            "**Multiattack.** The cloaker makes two attacks: one with its bite and one with its tail.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +6 to hit, reach 5 ft., one creature. Hit: 10 (2d6+3) piercing damage.\n\n"
-            "**Moan.** Each non-aberration within 60 ft.: DC 13 Wis save or frightened until end of next turn."
+            "**Multiattack.** The cloaker makes one Attach attack and two Tail attacks.\n\n"
+            "**Attach.** *Melee Attack Roll:* +6, reach 5 ft. *Hit:* 13 (3d6 + 3) Piercing damage. If the target is a Large or smaller creature, the cloaker attaches to it. While the cloaker is attached, the target has the Blinded condition, and the cloaker can't make Attach attacks against other targets. In addition, the cloaker halves the damage it takes (round down), and the target takes the same amount of damage. The cloaker can detach itself by spending 5 feet of movement. The target or a creature within 5 feet of it can take an action to try to detach the cloaker, doing so by succeeding on a DC 14 Strength (Athletics) check.\n\n"
+            "**Tail.** *Melee Attack Roll:* +6, reach 10 ft. *Hit:* 8 (1d10 + 3) Slashing damage.\n\n"
+            "**Light Sensitivity (Trait).** While in Bright Light, the cloaker has Disadvantage on attack rolls."
         ),
     ),
     "Spirit Naga": dict(
-        size="L", type="monstrosity", ac=15, hp=75, die="10", dice=10,
+        size="L", type="fiend", ac=17, hp=135, die="10", dice=18,
         str_=18, dex=17, con=14, int_=16, wis=15, cha=16,
         speed="40 ft.", langs="Abyssal, Common",
         actions=(
-            "**Bite.** *Melee Weapon Attack:* +7 to hit, reach 10 ft., one creature. Hit: 7 (1d6+4) piercing damage plus 13 (3d8) poison damage (DC 13 Con save halves).\n\n"
-            "**Spellcasting.** The naga is a 10th-level spellcaster (spell save DC 14, +6 spell attack)."
+            "**Multiattack.** The naga makes three attacks, using Bite or Necrotic Ray in any combination.\n\n"
+            "**Bite.** *Melee Attack Roll:* +7, reach 10 ft. *Hit:* 7 (1d6 + 4) Piercing damage plus 14 (4d6) Poison damage.\n\n"
+            "**Necrotic Ray.** *Ranged Attack Roll:* +6, range 60 ft. *Hit:* 21 (6d6) Necrotic damage.\n\n"
+            "**Fiendish Restoration (Trait).** If it dies, the naga returns to life in 1d6 days and regains all its Hit Points. Only a Wish spell can prevent this trait from functioning."
         ),
     ),
     "Hydra": dict(
-        size="H", type="monstrosity", ac=15, hp=172, die="12", dice=15,
+        size="H", type="monstrosity", ac=15, hp=184, die="12", dice=16,
         str_=20, dex=12, con=20, int_=2, wis=10, cha=7,
-        speed="30 ft., swim 30 ft.", langs="",
+        speed="40 ft., swim 40 ft.", langs="",
         actions=(
-            "**Multiattack.** The hydra makes as many bite attacks as it has heads.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +8 to hit, reach 10 ft., one target. Hit: 10 (1d10+5) piercing damage.\n\n"
-            "**Reactive Heads.** For each head beyond one, the hydra gets an extra reaction (each for one opportunity attack)."
+            "**Multiattack.** The hydra makes as many Bite attacks as it has heads.\n\n"
+            "**Bite.** *Melee Attack Roll:* +8, reach 10 ft. *Hit:* 10 (1d10 + 5) Piercing damage.\n\n"
+            "**Hold Breath (Trait).** The hydra can hold its breath for 1 hour.\n\n"
+            "**Multiple Heads (Trait).** The hydra has five heads. Whenever the hydra takes 25 damage or more on a single turn, one of its heads dies. The hydra dies if all its heads are dead. At the end of each of its turns when it has at least one living head, the hydra grows two heads for each of its heads that died since its last turn, unless it has taken Fire damage since its last turn. The hydra regains 20 Hit Points when it grows new heads.\n\n"
+            "**Reactive Heads (Trait).** For each head the hydra has beyond one, it gets an extra Reaction that can be used only for Opportunity Attacks."
         ),
     ),
     "Clay Golem": dict(
-        size="L", type="construct", ac=14, hp=133, die="10", dice=14,
+        size="L", type="construct", ac=14, hp=123, die="10", dice=13,
         str_=20, dex=9, con=18, int_=3, wis=8, cha=1,
-        speed="20 ft.", langs="understands the languages of its creator but can't speak",
+        speed="20 ft.", langs="Common plus one other language",
         actions=(
-            "**Multiattack.** The golem makes two slam attacks.\n\n"
-            "**Slam.** *Melee Weapon Attack:* +8 to hit, reach 5 ft., one target. Hit: 16 (2d10+5) bludgeoning damage. DC 15 Str save or knocked prone.\n\n"
-            "**Haste (Recharge 5-6).** Until the end of its next turn, the golem gains +2 AC, advantage on Dex saves, and an additional slam attack."
+            "**Multiattack.** The golem makes two Slam attacks, or it makes three Slam attacks if it used Hasten this turn.\n\n"
+            "**Slam.** *Melee Attack Roll:* +9, reach 5 ft. *Hit:* 10 (1d10 + 5) Bludgeoning damage plus 6 (1d12) Acid damage, and the target's Hit Point maximum decreases by an amount equal to the Acid damage taken.\n\n"
+            "**Acid Absorption (Trait).** Whenever the golem is subjected to Acid damage, it takes no damage and instead regains a number of Hit Points equal to the Acid damage dealt.\n\n"
+            "**Berserk (Trait).** Whenever the golem starts its turn Bloodied, roll 1d6. On a 6, the golem goes berserk. On each of its turns while berserk, the golem attacks the nearest creature it can see. If no creature is near enough to move to and attack, the golem attacks an object. Once the golem goes berserk, it continues to be berserk until it is destroyed or it is no longer Bloodied.\n\n"
+            "**Immutable Form (Trait).** The golem can't shape-shift.\n\n"
+            "**Magic Resistance (Trait).** The golem has Advantage on saving throws against spells and other magical effects."
         ),
     ),
     "Stone Golem": dict(
-        size="L", type="construct", ac=17, hp=178, die="10", dice=17,
+        size="L", type="construct", ac=18, hp=220, die="10", dice=21,
         str_=22, dex=9, con=20, int_=3, wis=11, cha=1,
-        speed="30 ft.", langs="understands the languages of its creator but can't speak",
+        speed="30 ft.", langs="understands Common plus two other languages but can't speak",
         actions=(
-            "**Multiattack.** The golem makes two slam attacks.\n\n"
-            "**Slam.** *Melee Weapon Attack:* +10 to hit, reach 5 ft., one target. Hit: 19 (3d8+6) bludgeoning damage.\n\n"
-            "**Slow (Recharge 5-6).** Each creature within 10 ft.: DC 17 Wis save or slowed (speed halved, -2 AC and Dex saves, no reactions) for 1 minute."
+            "**Multiattack.** The golem makes two attacks, using Slam or Force Bolt in any combination.\n\n"
+            "**Slam.** *Melee Attack Roll:* +10, reach 5 ft. *Hit:* 15 (2d8 + 6) Bludgeoning damage plus 9 (2d8) Force damage.\n\n"
+            "**Force Bolt.** *Ranged Attack Roll:* +9, range 120 ft. *Hit:* 22 (4d10) Force damage.\n\n"
+            "**Immutable Form (Trait).** The golem can't shape-shift.\n\n"
+            "**Magic Resistance (Trait).** The golem has Advantage on saving throws against spells and other magical effects."
         ),
     ),
     "Young Red Dragon": dict(
@@ -316,82 +378,97 @@ _SRD: Dict[str, Dict[str, Any]] = {
         str_=23, dex=10, con=21, int_=14, wis=11, cha=19,
         speed="40 ft., climb 40 ft., fly 80 ft.", langs="Common, Draconic",
         actions=(
-            "**Multiattack.** The dragon makes three attacks: one bite and two claws.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +10 to hit, reach 10 ft., one target. Hit: 17 (2d10+6) piercing plus 3 (1d6) fire damage.\n\n"
-            "**Claw.** *Melee Weapon Attack:* +10 to hit, reach 5 ft., one target. Hit: 13 (2d6+6) slashing damage.\n\n"
-            "**Fire Breath (Recharge 5-6).** 30-foot cone. DC 17 Dex save, 56 (16d6) fire damage on fail, half on success."
+            "**Multiattack.** The dragon makes three Rend attacks.\n\n"
+            "**Rend.** *Melee Attack Roll:* +10, reach 10 ft. *Hit:* 13 (2d6 + 6) Slashing damage plus 3 (1d6) Fire damage.\n\n"
+            "**Fire Breath (Recharge 5-6).** *Dexterity Saving Throw:* DC 17, each creature in a 30-foot Cone. *Failure:* 56 (16d6) Fire damage. *Success:* Half damage."
         ),
     ),
     "Aboleth": dict(
-        size="L", type="aberration", ac=17, hp=135, die="10", dice=18,
+        size="L", type="aberration", ac=17, hp=150, die="10", dice=20,
         str_=21, dex=9, con=15, int_=18, wis=15, cha=18,
-        speed="10 ft., swim 40 ft.", langs="Deep Speech, telepathy 120 ft.",
+        speed="10 ft., swim 40 ft.", langs="Deep Speech; telepathy 120 ft.",
         actions=(
-            "**Multiattack.** The aboleth makes three tentacle attacks.\n\n"
-            "**Tentacle.** *Melee Weapon Attack:* +9 to hit, reach 10 ft., one target. Hit: 12 (2d6+5) bludgeoning damage. DC 14 Con save or the creature's skin becomes translucent and slimy.\n\n"
-            "**Enslave (3/Day).** One creature within 30 ft.: DC 14 Wis save or charmed indefinitely."
+            "**Multiattack.** The aboleth makes two Tentacle attacks and uses either Consume Memories or Dominate Mind if available.\n\n"
+            "**Tentacle.** *Melee Attack Roll:* +9, reach 15 ft. *Hit:* 12 (2d6 + 5) Bludgeoning damage. If the target is a Large or smaller creature, it has the Grappled condition (escape DC 14) from one of four tentacles.\n\n"
+            "**Consume Memories.** *Intelligence Saving Throw:* DC 16, one creature within 30 feet that is Charmed or Grappled by the aboleth. *Failure:* 10 (3d6) Psychic damage. *Success:* Half damage. *Failure or Success:* The aboleth gains the target's memories if the target is a Humanoid and is reduced to 0 Hit Points by this action.\n\n"
+            "**Dominate Mind (2/Day).** *Wisdom Saving Throw:* DC 16, one creature the aboleth can see within 30 feet. *Failure:* The target has the Charmed condition until the aboleth dies or is on a different plane of existence from the target. While Charmed, the target acts as an ally to the aboleth and is under its control while within 60 feet of it. In addition, the aboleth and the target can communicate telepathically with each other over any distance. The target repeats the save whenever it takes damage as well as after every 24 hours it spends at least 1 mile away from the aboleth, ending the effect on itself on a success.\n\n"
+            "**Amphibious (Trait).** The aboleth can breathe air and water.\n\n"
+            "**Eldritch Restoration (Trait).** If destroyed, the aboleth gains a new body in 5d10 days, reviving with all its Hit Points in the Far Realm or another location chosen by the DM."
         ),
     ),
     "Beholder": dict(
-        size="L", type="aberration", ac=18, hp=180, die="10", dice=19,
-        str_=10, dex=14, con=18, int_=17, wis=15, cha=17,
-        speed="0 ft., fly 20 ft. (hover)", langs="Deep Speech, Undercommon",
+        size="L", type="aberration", ac=18, hp=190, die="10", dice=20,
+        str_=16, dex=14, con=18, int_=17, wis=15, cha=17,
+        speed="5 ft., fly 40 ft. (hover)", langs="Deep Speech, Undercommon",
         actions=(
-            "**Bite.** *Melee Weapon Attack:* +5 to hit, reach 5 ft., one target. Hit: 14 (4d6) piercing damage.\n\n"
-            "**Eye Rays.** The beholder shoots three of its magical eye rays at random targets it can see within 120 ft. (roll 1d10 each)."
+            "**Multiattack.** The beholder uses Eye Rays three times.\n\n"
+            "**Bite.** *Melee Attack Roll:* +8, reach 5 ft. *Hit:* 13 (3d6 + 3) Piercing damage.\n\n"
+            "**Eye Rays.** The beholder randomly shoots one of the following magical rays at a target it can see within 120 feet of itself (roll 1d10; reroll if the beholder has already used that ray during this turn):\n\n"
+            "**Legendary Resistance (3/Day, or 4/Day in Lair) (Trait).** If the beholder fails a saving throw, it can choose to succeed instead."
         ),
     ),
     "Adult Black Dragon": dict(
         size="H", type="dragon", ac=19, hp=195, die="12", dice=17,
-        str_=23, dex=14, con=21, int_=14, wis=13, cha=17,
+        str_=23, dex=14, con=21, int_=14, wis=13, cha=19,
         speed="40 ft., fly 80 ft., swim 40 ft.", langs="Common, Draconic",
         actions=(
-            "**Multiattack.** The dragon uses Frightful Presence then makes three attacks: one bite and two claws.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +11 to hit, reach 10 ft., one target. Hit: 17 (2d10+6) piercing plus 4 (1d8) acid.\n\n"
-            "**Acid Breath (Recharge 5-6).** 60-foot line, 5 ft. wide. DC 18 Dex save, 54 (12d8) acid on fail, half on success."
+            "**Multiattack.** The dragon makes three Rend attacks. It can replace one attack with a use of Spellcasting to cast Melf's Acid Arrow (level 3 version).\n\n"
+            "**Rend.** *Melee Attack Roll:* +11, reach 10 ft. *Hit:* 13 (2d6 + 6) Slashing damage plus 4 (1d8) Acid damage.\n\n"
+            "**Acid Breath (Recharge 5-6).** *Dexterity Saving Throw:* DC 18, each creature in a 60-foot-long, 5-foot-wide Line. *Failure:* 54 (12d8) Acid damage. *Success:* Half damage.\n\n"
+            "**Amphibious (Trait).** The dragon can breathe air and water.\n\n"
+            "**Legendary Resistance (3/Day, or 4/Day in Lair) (Trait).** If the dragon fails a saving throw, it can choose to succeed instead."
         ),
     ),
     "Mummy Lord": dict(
-        size="M", type="undead", ac=17, hp=97, die="8", dice=13,
-        str_=18, dex=10, con=17, int_=11, wis=18, cha=16,
-        speed="20 ft.", langs="the languages it knew in life",
+        size="S", type="undead", ac=17, hp=187, die="8", dice=25,
+        str_=18, dex=10, con=17, int_=11, wis=19, cha=16,
+        speed="30 ft.", langs="Common plus three other languages",
         actions=(
-            "**Multiattack.** The mummy lord makes two attacks: one with its rotting fist and one with its Dreadful Glare.\n\n"
-            "**Rotting Fist.** *Melee Weapon Attack:* +9 to hit, reach 5 ft., one target. Hit: 14 (3d6+4) bludgeoning plus 21 (6d6) necrotic. DC 16 Con save or max HP reduced.\n\n"
-            "**Dreadful Glare.** One creature within 60 ft.: DC 16 Wis save or frightened until end of mummy lord's next turn."
+            "**Multiattack.** The mummy makes one Rotting Fist or Channel Negative Energy attack, and it uses Dreadful Glare.\n\n"
+            "**Rotting Fist.** *Melee Attack Roll:* +9, reach 5 ft. *Hit:* 15 (2d10 + 4) Bludgeoning damage plus 10 (3d6) Necrotic damage. If the target is a creature, it is cursed. While cursed, the target can't regain Hit Points, it gains no benefit from finishing a Long Rest, and its Hit Point maximum decreases by 10 (3d6) every 24 hours that elapse. A creature dies and turns to dust if reduced to 0 Hit Points by this attack.\n\n"
+            "**Channel Negative Energy.** *Ranged Attack Roll:* +9, range 60 ft. *Hit:* 25 (6d6 + 4) Necrotic damage.\n\n"
+            "**Dreadful Glare.** *Wisdom Saving Throw:* DC 17, one creature the mummy can see within 60 feet. *Failure:* 25 (6d6 + 4) Psychic damage, and the target has the Paralyzed condition until the end of the mummy's next turn.\n\n"
+            "**Legendary Resistance (3/Day, or 4/Day in Lair) (Trait).** If the mummy fails a saving throw, it can choose to succeed instead.\n\n"
+            "**Magic Resistance (Trait).** The mummy has Advantage on saving throws against spells and other magical effects."
         ),
     ),
     "Adult Blue Dragon": dict(
-        size="H", type="dragon", ac=19, hp=225, die="12", dice=18,
-        str_=25, dex=10, con=23, int_=16, wis=13, cha=20,
+        size="H", type="dragon", ac=19, hp=212, die="12", dice=17,
+        str_=25, dex=10, con=23, int_=16, wis=15, cha=20,
         speed="40 ft., burrow 30 ft., fly 80 ft.", langs="Common, Draconic",
         actions=(
-            "**Multiattack.** The dragon uses Frightful Presence then makes three attacks: one bite and two claws.\n\n"
-            "**Bite.** *Melee Weapon Attack:* +12 to hit, reach 10 ft., one target. Hit: 18 (2d10+7) piercing plus 5 (1d10) lightning.\n\n"
-            "**Lightning Breath (Recharge 5-6).** 90-foot line, 5 ft. wide. DC 19 Dex save, 66 (12d10) lightning on fail, half on success."
+            "**Multiattack.** The dragon makes three Rend attacks. It can replace one attack with a use of Spellcasting to cast Shatter.\n\n"
+            "**Rend.** *Melee Attack Roll:* +12, reach 10 ft. *Hit:* 16 (2d8 + 7) Slashing damage plus 5 (1d10) Lightning damage.\n\n"
+            "**Lightning Breath (Recharge 5-6).** *Dexterity Saving Throw:* DC 19, each creature in a 90-foot-long, 5-foot-wide Line. *Failure:* 60 (11d10) Lightning damage. *Success:* Half damage.\n\n"
+            "**Legendary Resistance (3/Day, or 4/Day in Lair) (Trait).** If the dragon fails a saving throw, it can choose to succeed instead."
         ),
     ),
     "Death Knight": dict(
-        size="M", type="undead", ac=20, hp=180, die="8", dice=24,
-        str_=20, dex=11, con=17, int_=12, wis=16, cha=18,
+        size="S", type="undead", ac=20, hp=199, die="8", dice=21,
+        str_=20, dex=11, con=20, int_=12, wis=16, cha=18,
         speed="30 ft.", langs="Abyssal, Common",
         actions=(
-            "**Multiattack.** The death knight makes three longsword attacks.\n\n"
-            "**Longsword.** *Melee Weapon Attack:* +11 to hit, reach 5 ft., one target. Hit: 9 (1d8+5) slashing plus 18 (4d8) necrotic.\n\n"
-            "**Hellfire Orb (1/Day).** 20-foot radius sphere within 180 ft. DC 18 Dex save: 35 (10d6) fire plus 35 (10d6) necrotic on fail, half on success."
+            "**Multiattack.** The death knight makes three Dread Blade attacks.\n\n"
+            "**Dread Blade.** *Melee Attack Roll:* +11, reach 5 ft. *Hit:* 12 (2d6 + 5) Slashing damage plus 13 (3d8) Necrotic damage.\n\n"
+            "**Hellfire Orb (Recharge 5-6).** *Dexterity Saving Throw:* DC 18, each creature in a 20-foot-radius Sphere centered on a point the death knight can see within 120 feet. *Failure:* 35 (10d6) Fire damage plus 35 (10d6) Necrotic damage. *Success:* Half damage.\n\n"
+            "**Legendary Resistance (3/Day) (Trait).** If the death knight fails a saving throw, it can choose to succeed instead.\n\n"
+            "**Magic Resistance (Trait).** The death knight has Advantage on saving throws against spells and other magical effects.\n\n"
+            "**Marshal Undead (Trait).** Undead creatures of the death knight's choice (excluding itself) in a 60-foot Emanation originating from it have Advantage on attack rolls and saving throws. It can't use this trait if it has the Incapacitated condition."
         ),
     ),
     "Lich": dict(
-        size="M", type="undead", ac=17, hp=135, die="8", dice=18,
-        str_=11, dex=16, con=16, int_=20, wis=14, cha=16,
-        speed="30 ft.", langs="Common plus up to 5 other languages",
+        size="M", type="undead", ac=20, hp=315, die="8", dice=42,
+        str_=11, dex=16, con=16, int_=21, wis=14, cha=16,
+        speed="30 ft.", langs="all",
         actions=(
-            "**Paralyzing Touch.** *Melee Spell Attack:* +12 to hit, reach 5 ft., one creature. Hit: 10 (3d6) cold damage. DC 18 Con save or paralyzed 1 minute (save ends each turn).\n\n"
-            "**Spellcasting.** 18th-level spellcaster (spell save DC 20, +12 spell attack). Spells include: disintegrate, finger of death, power word kill."
+            "**Multiattack.** The lich makes three attacks, using Eldritch Burst or Paralyzing Touch in any combination.\n\n"
+            "**Eldritch Burst.** *Melee or Ranged Attack Roll:* +12, reach 5 ft. or range 120 ft. *Hit:* 31 (4d12 + 5) Force damage.\n\n"
+            "**Paralyzing Touch.** *Melee Attack Roll:* +12, reach 5 ft. *Hit:* 15 (3d6 + 5) Cold damage, and the target has the Paralyzed condition until the start of the lich's next turn.\n\n"
+            "**Legendary Resistance (4/Day, or 5/Day in Lair) (Trait).** If the lich fails a saving throw, it can choose to succeed instead.\n\n"
+            "**Spirit Jar (Trait).** If destroyed, the lich reforms in 1d10 days if it has a spirit jar, reviving with all its Hit Points. The new body appears in an unoccupied space within the lich's lair."
         ),
     ),
 }
-
 # ── CR-formula stats (DMG p.274-279) ─────────────────────────────────────────
 # Maps creature type to (primary_ab, secondary_ab, typical_languages)
 _TYPE_PROFILE: Dict[str, Dict] = {
@@ -460,8 +537,8 @@ def _cr_formula(cr: str, creature_type: str, size: str,
     pp         = 10 + _mod(wis) + (pb if n >= 1 else 0)
 
     actions = (
-        f"**Attack.** *Melee Weapon Attack:* {'+' if atk_bonus >= 0 else ''}{atk_bonus} to hit, reach 5 ft., one target. "
-        f"Hit: {damage} ({_damage_dice(damage, _size_die)}) damage."
+        f"**Attack.** *Melee Attack Roll:* {'+' if atk_bonus >= 0 else ''}{atk_bonus}, reach 5 ft. "
+        f"*Hit:* {damage} ({_damage_dice(damage, _size_die)}) damage."
     )
 
     return dict(

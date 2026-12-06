@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 
 DOCS_DIR = Path(__file__).resolve().parent.parent.parent / "campaign_docs"
-GAZETTEER_FILE = DOCS_DIR / "city_gazetteer.json"
 
 # Cache the gazetteer after first load
 _gazetteer_cache: Optional[dict] = None
@@ -64,16 +63,7 @@ def load_gazetteer() -> dict:
         if _gazetteer_cache is not None and (now - _gazetteer_cache_ts) < GAZETTEER_CACHE_TTL:
             return _gazetteer_cache
 
-    if not GAZETTEER_FILE.exists():
-        return {"districts": {}, "warrens_distribution": [], "underground_network": {}}
-
-    try:
-        _gazetteer_cache = json.loads(GAZETTEER_FILE.read_text(encoding="utf-8"))
-        _gazetteer_cache_ts = now
-        _gazetteer_cache_revision = f"file:{GAZETTEER_FILE.stat().st_mtime}"
-        return _gazetteer_cache
-    except Exception:
-        return {"districts": {}, "warrens_distribution": [], "underground_network": {}}
+    return {"districts": {}, "warrens_distribution": [], "underground_network": {}}
 
 
 def get_districts_by_faction(faction: str) -> List[str]:
